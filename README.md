@@ -34,6 +34,14 @@
 ## 🎬 Demo Videos
 
 <p align="center">
+  <b>V2.0.0 Teaser</b><br>
+  <a href="https://youtu.be/UYXWA0zJOyM">
+    <img src="https://img.youtube.com/vi/UYXWA0zJOyM/maxresdefault.jpg"
+         alt="Quad Morph Filter V2.0.0 - Teaser" width="640" height="360">
+  </a>
+</p>
+
+<p align="center">
   <b>Introduction (概要編)</b><br>
   <a href="https://youtu.be/DlfUTYyS-48">
     <img src="https://img.youtube.com/vi/DlfUTYyS-48/maxresdefault.jpg"
