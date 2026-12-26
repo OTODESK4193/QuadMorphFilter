@@ -143,6 +143,11 @@ void TptFilter::reset()
             state.fdnLpState[s][ch] = 0.0f;
         }
 
+    // 決定論的ノイズシード初期化
+    state.noiseRng[0] = 0x13579BDFu;
+    state.noiseRng[1] = 0x2468ACE1u;
+    state.svfHasPrevG = false;
+
     // Per-channel
     for (int ch = 0; ch < 2; ++ch) {
         state.rmsIn[ch] = 0.0f; state.rmsOut[ch] = 0.0f; state.agcGain[ch] = 1.0f;
@@ -167,8 +172,8 @@ void TptFilter::reset()
             state.aa_s2[a][ch] = 0.0f;
         }
 
+        state.diodeFbHpfS[ch] = 0.0f;
         state.diodeHpfS[ch] = 0.0f;
-        state.diodePrevY4[ch] = 0.0f;
     }
 
     // Wavefolder ADAA (Model 9): wf_F_z1 の厳密な初期値は -cos(0) = -1.0
@@ -426,12 +431,36 @@ void TptFilter::updateCoefficients()
         state.g = std::tan(wd);
         state.ladderG = state.g / (1.0f + state.g);
 
-        if (m == 0 || m == 3 || m == 4 || m == 6 || m == 7 || m == 9 ||
-            m == 14 || m == 16 || m == 21 || m == 23 || m == 26 || m == 27)
+        if (m == 0)
+        {
+            // Model 0 (Clean SVF): 低 Res 時の過度な過減衰を防ぎ、Type 0 (LP) では
+            // Vicanek-TPT マッチド LP 補正でナイキスト付近のクランピングを解消する。
+            const float floorQ = (state.currentStages > 1) ? 0.5f : 0.35f;
+            const float adjRes = std::max(floorQ, currentRes * state.scalerSVF);
+            const float baseR = 1.0f / (2.0f * adjRes);
+            if (state.filterType == 0)
+            {
+                const float wNyq = (static_cast<float>(state.sampleRate) * 0.5f) / safeCutoff;
+                const float d1 = 1.0f - wNyq * wNyq;
+                const float d2 = wNyq / adjRes;
+                const float aNyq = 1.0f / std::sqrt(d1 * d1 + d2 * d2);
+                state.svfNyqMatch = aNyq;
+                state.R = baseR * (1.0f + aNyq);
+            }
+            else
+            {
+                state.svfNyqMatch = 0.0f;
+                state.R = baseR;
+            }
+            state.h = 1.0f / (1.0f + 2.0f * state.R * state.g + state.g * state.g);
+        }
+        else if (m == 3 || m == 4 || m == 6 || m == 7 || m == 9 ||
+                 m == 14 || m == 16 || m == 21 || m == 23 || m == 26 || m == 27)
         {
             float adjRes = currentRes * ((m != 7 && m != 14 && m != 21) ? state.scalerSVF : 1.0f);
             state.R = 1.0f / (2.0f * adjRes);
             state.h = 1.0f / (1.0f + 2.0f * state.R * state.g + state.g * state.g);
+            state.svfNyqMatch = 0.0f;
         }
         else if (m == 10)
         {
@@ -467,19 +496,12 @@ float TptFilter::processSample(int ch, float x)
     const int m = state.filterModel;
 
     // ===== 共通前処理: comp =====
+    // Model 0 (Clean SVF), Model 1 (Moog: 内部ベース補正あり), Model 2 (TB-303: 内部ドライブあり) は除外
     float comp = 1.0f;
-    if (m == 0 || m == 4 || m == 5 || m == 6 || m == 9 || m == 11 || m == 16 || m == 26)
+    if (m == 4 || m == 5 || m == 6 || m == 9 || m == 11 || m == 16 || m == 26)
         comp = 1.0f + state.currentResVal * 0.1f;
-    else if (m == 1 || m == 12 || m == 13 || m == 15)
+    else if (m == 12 || m == 13 || m == 15)
         comp = 1.0f + 0.5f * state.ladderRes;
-    else if (m == 2) {
-        float k_max = 4.2f;
-        if (state.slopeIdx == 1) k_max = 4.6f;
-        else if (state.slopeIdx == 2) k_max = 5.0f;
-        float k_val = juce::jmap(state.currentResVal, 0.1f, 10.0f, 0.0f, k_max);
-        comp = 1.0f + 0.2f * k_val;
-    }
-
     else if (m == 7)
         comp = 1.0f + state.currentResVal * 0.15f;
     x *= comp;
@@ -581,10 +603,39 @@ void TptFilter::process(juce::AudioBuffer<float>& buffer)
 
         float* wp[2] = { nullptr, nullptr };
         for (int ch = 0; ch < numChannels; ++ch) wp[ch] = buffer.getWritePointer(ch);
+        float gInterp = state.svfHasPrevG ? state.svfPrevG : state.g;
+        float gStep = 0.0f;
         for (int i = 0; i < numSamples; ++i) {
-            if (i % 16 == 0) updateCoefficients();
-            for (int ch = 0; ch < numChannels; ++ch)
-                wp[ch][i] = processSample(ch, wp[ch][i]);
+            if (i % 16 == 0) {
+                const float gBefore = state.g;
+                updateCoefficients();
+                if (state.filterModel == 0) {
+                    if (!state.svfHasPrevG) {
+                        gInterp = state.g;
+                        state.svfHasPrevG = true;
+                        gStep = 0.0f;
+                    } else {
+                        const int span = juce::jmin(16, numSamples - i);
+                        gInterp = gBefore;
+                        gStep = (state.g - gBefore) / static_cast<float>(span);
+                    }
+                }
+            }
+            if (state.filterModel == 0) {
+                gInterp += gStep;
+                const float savedG = state.g;
+                const float savedH = state.h;
+                state.g = gInterp;
+                state.h = 1.0f / (1.0f + 2.0f * state.R * gInterp + gInterp * gInterp);
+                for (int ch = 0; ch < numChannels; ++ch)
+                    wp[ch][i] = processSample(ch, wp[ch][i]);
+                state.svfPrevG = gInterp;
+                state.g = savedG;
+                state.h = savedH;
+            } else {
+                for (int ch = 0; ch < numChannels; ++ch)
+                    wp[ch][i] = processSample(ch, wp[ch][i]);
+            }
         }
         return;
     }

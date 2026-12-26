@@ -10,6 +10,7 @@
 #include "DSP/LfoEngine.h"
 #include "DSP/Lfo5Engine.h"
 #include "DSP/MorphEngine.h"
+#include "DSP/MasterLimiter.h"
 #include <vector>
 #include <array>
 #include <atomic>
@@ -65,6 +66,15 @@ public:
 
     /** Sync モードで実際に鳴っている刻みに最も近い音符インデックス（-1 = 変調なし）。 */
     int getEffectiveSyncIndex(int index) const { return lfoEngine.getEffectiveSyncIndex(index); }
+
+    /** V2.0.0 Master Limiter / Clipper の直近ブロック最大 GR [dB] (0 以下)。 */
+    float getLimiterGrDb() const noexcept { return masterLimiter.getBlockGainReductionDb(); }
+
+    /** Limiter の現在レイテンシ [samples]。 */
+    int getLimiterLatencySamples() const noexcept { return lastLimiterLatency.load(std::memory_order_relaxed); }
+
+    /** Oversampling の現在レイテンシ [samples]。 */
+    int getOsLatencySamples() const noexcept { return lastOsLatency.load(std::memory_order_relaxed); }
 
     // ===== Recording データセッター =====
     void setLfoRecordingData(int index, const std::array<juce::Point<float>, 2048>& buffer, int len)
@@ -177,6 +187,15 @@ private:
         std::atomic<float>* dryWet           = nullptr;
         std::atomic<float>* masterGain       = nullptr;
         std::atomic<float>* limiterCeiling   = nullptr;
+        std::atomic<float>* limiterEnabled   = nullptr;
+        std::atomic<float>* limiterMode      = nullptr;
+        std::atomic<float>* limiterLookahead = nullptr;
+        std::atomic<float>* limiterTruePeak  = nullptr;
+        std::atomic<float>* limiterLink      = nullptr;
+        std::atomic<float>* limiterRelease   = nullptr;
+        std::atomic<float>* limiterAutoRel   = nullptr;
+        std::atomic<float>* limiterDrive     = nullptr;
+        std::atomic<float>* limiterKnee      = nullptr;
         std::atomic<float>* lfo1en           = nullptr;
         std::atomic<float>* lfo1wave         = nullptr;
         std::atomic<float>* lfo2en           = nullptr;
@@ -221,7 +240,10 @@ private:
     int dryDelayMask = 0;
     int dryDelayWriteIdx = 0;
 
-    float currentGainReduction[2] = { 1.0f, 1.0f };
+    // V2.0.0 Hybrid ADAA1 Clipper + True-Peak Lookahead Stereo Limiter
+    MasterLimiter masterLimiter;
+    std::atomic<int> lastOsLatency { 0 };
+    std::atomic<int> lastLimiterLatency { 0 };
 
     // ===== Ableton Live フェイルセーフ用 =====
     double expectedSampleRate = 0.0;

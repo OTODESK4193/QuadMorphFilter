@@ -1,0 +1,52 @@
+============================================================
+ QuadMorphFilter Verification Suite [VERIFY]
+ JUCE 9.0.4
+ sizeof(TptFilterState) = 1052104 bytes (1.003365 MiB)
+============================================================
+  G1 model= 0 impRms=0.007805 impPk=0.097459 swRms=0.226283 swPk=0.839306 finite=1 dBase=0.230824 [CHANGED]
+  G1 model= 1 impRms=0.001840 impPk=0.026709 swRms=0.120747 swPk=0.279448 finite=1 dBase=0.133549 [CHANGED]
+  G1 model= 2 impRms=0.001433 impPk=0.009842 swRms=0.081254 swPk=0.220932 finite=1 dBase=0.087236 [CHANGED]
+  G1 model= 3 impRms=0.008445 impPk=0.106731 swRms=0.230940 swPk=0.895803 finite=1 dBase=0.076472 [CHANGED]
+  G1 model= 4 impRms=0.000000 impPk=0.000000 swRms=0.277085 swPk=0.681645 finite=1 dBase=0.009795 [CHANGED]
+  G1 model= 5 impRms=0.015518 impPk=0.227641 swRms=0.643885 swPk=2.711295 finite=1 dBase=0.043079 [CHANGED]
+  G1 model= 6 impRms=0.013028 impPk=0.697423 swRms=0.248657 swPk=0.508232 finite=1 dBase=0.037385 [CHANGED]
+  G1 model= 7 impRms=0.001431 impPk=0.024099 swRms=0.129815 swPk=0.319404 finite=1 dBase=0.051251 [CHANGED]
+  G1 model= 8 impRms=0.012429 impPk=0.725367 swRms=0.190509 swPk=0.470914 finite=1 dBase=0.001545 [CHANGED]
+  G1 model= 9 impRms=0.037751 impPk=0.464290 swRms=0.427377 swPk=0.881278 finite=1 dBase=0.409598 [CHANGED]
+  G1 model=10 impRms=0.007944 impPk=0.500231 swRms=0.142358 swPk=0.358721 finite=1 dBase=0.047209 [CHANGED]
+  G1 model=11 impRms=0.020318 impPk=0.996811 swRms=0.251814 swPk=0.428110 finite=1 dBase=0.280829 [CHANGED]
+  G1 model=12 impRms=0.001443 impPk=0.020662 swRms=0.165612 swPk=0.418894 finite=1 dBase=0.035643 [CHANGED]
+  G1 model=13 impRms=0.002783 impPk=0.038567 swRms=0.125465 swPk=0.267120 finite=1 dBase=0.021773 [CHANGED]
+  G1 model=14 impRms=0.024297 impPk=0.236481 swRms=0.443754 swPk=1.806105 finite=1 dBase=0.185193 [CHANGED]
+  G1 model=15 impRms=0.001863 impPk=0.026701 swRms=0.155968 swPk=0.372976 finite=1 dBase=0.030731 [CHANGED]
+  G1 model=16 impRms=0.001547 impPk=0.021574 swRms=0.101991 swPk=0.230205 finite=1 dBase=0.011271 [CHANGED]
+  G1 model=17 impRms=0.005680 impPk=0.081949 swRms=0.172811 swPk=0.456480 finite=1 dBase=0.019817 [CHANGED]
+  G1 model=18 impRms=0.003969 impPk=0.056912 swRms=0.148849 swPk=0.292719 finite=1 dBase=0.002325 [CHANGED]
+  G1 model=19 impRms=0.003363 impPk=0.056483 swRms=0.135110 swPk=0.271992 finite=1 dBase=0.000486 [CHANGED]
+  G1 model=20 impRms=0.003755 impPk=0.052714 swRms=0.142742 swPk=0.279579 finite=1 dBase=0.010697 [CHANGED]
+  G1 model=21 impRms=0.000014 impPk=0.000093 swRms=0.107394 swPk=0.233402 finite=1 dBase=0.000000 [UNCHANGED]
+  G1 model=22 impRms=0.033025 impPk=1.167461 swRms=1.038351 swPk=5.248433 finite=1 dBase=0.253303 [CHANGED]
+  G1 model=23 impRms=0.013236 impPk=0.084677 swRms=0.327954 swPk=1.545001 finite=1 dBase=0.057569 [CHANGED]
+  G1 model=24 impRms=0.012417 impPk=0.564226 swRms=0.218051 swPk=0.517369 finite=1 dBase=0.031644 [CHANGED]
+  G1 model=25 impRms=0.006392 impPk=0.061129 swRms=0.228315 swPk=0.808094 finite=1 dBase=0.005762 [CHANGED]
+  G1 model=26 impRms=0.011363 impPk=0.689542 swRms=0.232782 swPk=0.532230 finite=1 dBase=0.067319 [CHANGED]
+  G1 model=27 impRms=0.008428 impPk=0.091864 swRms=0.225251 swPk=0.732548 finite=1 dBase=0.053744 [CHANGED]
+[PASS] G1_SNAPSHOT_28_MODELS | all 28 finite, changed_vs_base=27
+[PASS] G2_MULTISR_28X4 | bad=0/112
+[PASS] T1_ISSUE1_MODEL4_CUTOFF_TRACKING | srrImage@450Hz(fc=600:1.514e-01, fc=6000:3.542e-05) ratio=4.274e+03
+[PASS] T2_ISSUE2_VISUALIZER_MAG_FINITE | bad=0/168 (getMagnitudeForFrequency deleted)
+[PASS] T3_ISSUE3_MODEL26_RES_FEEDBACK | directDiff(0.1,5)=6.038e-02, directDiff(5,10)=2.161e-01, minDiff(0.1,5)=1.055e-01, minDiff(5,10)=1.115e-01, worstTail=9.488e-04, stable=1
+[PASS] T4_ISSUE4_MODEL10_FOUR_ARRIVALS | E=(4.294e-02, 1.991e-02, 9.286e-03, 5.039e-03)
+[PASS] T5_ISSUE5_MODEL24_SSB_REJECTION | Up(1200/800)=51.70 dB, Down(800/1200)=41.65 dB
+[PASS] T6_ISSUE6_FDN_192K_4X_OS | E=(3.499e-02, 1.215e-02, 6.337e-03, 3.287e-03)
+[PASS] T7_ISSUE7_ZERO_AUDIO_ALLOC | allocs=0, sizeof(TptFilterState)=1052104
+[PASS] T8_ISSUE8_OS_LATENCY_ALIGN | lat(1x/2x/4x)=(0/4/6) exactInt=1 peakA=17 peakB=17 peakDW50=17 dw50Spikes=1 procLat=102
+[PASS] L1_MASTER_LIMITER_LA_TP_LINK | lat=102 ISP=-0.073dB LRbalErr=0.000dB nanSafe=1 allocs=0
+[PASS] L2_MASTER_LIMITER_CLIP_HYBRID | ceil=0.9441 pkHard=0.9441 pkSoft=0.9441 pkHyb=0.9437 clipLat=0/0
+[PASS] M0_CLEAN_SVF_V2 | passbandDiff=0.06dB lp18k=-8.51dB (analog -7.83) bp1k@Q5=-0.02dB
+[PASS] M1_MOOG_LADDER_V2 | bassDelta(Q6 vs Q0.5)=-1.31dB detDiff=0.00 oscPk=0.12 finite=1
+[PASS] M2_TB303_COUPLED_V2 | accDiff(0,1)=0.028 accDiff(1,2)=0.034 bass60Rms=0.211 finite=1
+[PASS] P1_PROCESSOR_MULTISR_STATE | 4/4 SR ok
+============================================================
+ SUMMARY: failures=0
+============================================================

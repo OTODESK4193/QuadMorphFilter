@@ -4,6 +4,42 @@ MITOSIS の開発・検証方式に準拠し、実測ログ（`verification/`）
 
 ---
 
+## V1.5.2（2026-12-26、Windows x64 / MSVC 19.51 / Ninja / JUCE 9.0.4）
+
+### 変更対象
+- **案 L-B（`Source/DSP/MasterLimiter.h` 新設 + Config タブ 2 カラム化）**:
+  - `SYNTH` の ADAA1 クリッパー（閉形式 C¹ 2 次ソフトニー拡張）＋ `Wavetable` の `NaN/Inf` 防御・ステレオリンク ＋ `MITOSIS` の 2 ms ルックアヘッド（O(1) 単調循環 deque＋移動平均アタック）＋ 4× True-Peak（2 ms: 16 タップ窓付き sinc、0 ms: 4 点 Catmull-Rom）＋ デュアルステージ Auto Release を統合。
+  - 既存 `limiterCeiling` ID は完全互換維持。`limiterEnabled` / `limiterMode` / `limiterLookahead` / `limiterTruePeak` / `limiterLink` / `limiterRelease` / `limiterAutoRel` / `limiterDrive` / `limiterKnee` の 9 パラメーターと Config タブ内 GR メーター・実レイテンシ表示を追加。
+- **Model 0（Clean SVF・案 0-B）**: `comp` 除外（ユニティ通過域）、低 Res 過減衰フロア、Vicanek-TPT マッチド LP（`lp - A_nyq * hp`、`R = (1 + A_nyq)/(2Q)`）、ユニティピーク BP（`2R·bp`）、16 サンプルサブブロック内 `g` 線形補間。
+- **Model 1（Moog Ladder・案 1-C）**: 4 段フル `tanh` 非線形 ZDF ラダー（ループ内ナイーブ ADAA1 廃止＋`moogAdaaPrevInput` 削除）、個体差ミスマッチ `{0.994, 1.005, 0.997, 1.003}`＋ゼロ中心微小バイアス（偶数次倍音）、`bassComp = 0.45`、連続 NR（`k = 4.0` 段差解消）、決定論的 xorshift32 熱雑音シード、2 極（12 dB）専用フィードバック。
+- **Model 2（TB-303 Diode Ladder・案 2-B）**: Stinchcombe / Open303 準拠の双方向結合 ZDF ダイオードラダー（`C1 = 18 nF / C2-4 = 33 nF`, `k_osc ≈ 21.56`）、事前計算 Thomas 分解、**帰還経路専用 160 Hz HPF**（出力は 8 Hz DC ブロッカーのみで低域維持）、Accent 連動ドライブ＋ゼロ中心非対称ダイオード飽和、大域収束 NR（`f'(v) >= 1`）、決定論的热雑音シード、未使用 `diodePrevY4` 削除。
+
+### 静的スキャン（`Tools/static_scan.py`）
+- `String::formatted.*%s` : **0**
+- `UI non-ASCII literals` : **0**
+
+### 検証結果（`QuadMorphFilterTests`、`EXIT=0`, `failures=0`）
+生ログ: `verification/v152_tests.txt`（全 16 項目 PASS）。
+
+| テスト項目 | 基準 | V1.5.2 実測値 | 合否 |
+|---|---|---|---|
+| `sizeof(TptFilterState)` | — | `1,052,104 B (1.003365 MiB)` | OK |
+| `G1_SNAPSHOT_28_MODELS` | 全 28 有限 | all 28 finite (`changed_vs_base=27`) | **PASS** |
+| `G2_MULTISR_28X4` | 0/112 bad | `bad=0/112` | **PASS** |
+| `T1`–`T7` / `P1` | 全回帰維持 | 全項目 PASS（`allocs=0`, `4/4 SR ok`） | **PASS** |
+| `T8_ISSUE8_OS_LATENCY_ALIGN` | `exactInt=1`, `|A-B|<=2`, `dw50Spikes==1` | `lat=(0/4/6) exactInt=1 peakA=17 peakB=17 peakDW50=17 dw50Spikes=1 procLat=102` | **PASS** |
+| `L1_MASTER_LIMITER_LA_TP_LINK` | `ISP<=+0.15dB`, `|LR|<=0.05dB`, `nanSafe=1`, `allocs=0` | `lat=102 ISP=-0.073dB LRbalErr=0.000dB nanSafe=1 allocs=0` | **PASS** |
+| `L2_MASTER_LIMITER_CLIP_HYBRID` | 全出力 `<= ceil`, `clipLat=0` | `ceil=0.9441 pkHard=0.9441 pkSoft=0.9441 pkHyb=0.9437 clipLat=0/0` | **PASS** |
+| `M0_CLEAN_SVF_V2` | `passbandDiff<0.5dB`, `|lp18k-(-7.83)|<1.5dB`, `|bp|<1dB` | `passbandDiff=0.06dB lp18k=-8.51dB bp1k@Q5=-0.02dB` | **PASS** |
+| `M1_MOOG_LADDER_V2` | `bassDelta>-6dB`, `detDiff==0`, 有限 | `bassDelta=-1.31dB detDiff=0.00 oscPk=0.12 finite=1` | **PASS** |
+| `M2_TB303_COUPLED_V2` | Accent 差 `>0.02`, `bass60>0.05`, 有限 | `accDiff(0,1)=0.028 accDiff(1,2)=0.034 bass60Rms=0.211 finite=1` | **PASS** |
+
+- Standalone 4 秒スモーク起動：`SMOKE_EXITED_EARLY=False RESPONDING=True`
+- `dist\latest\Quad-Morph Filter.exe`：`7,867,392 B` / `1.5.2`
+- `dist\latest\Quad-Morph Filter.vst3`：`7,417,856 B` / `1.5.2`
+
+---
+
 ## V1.5.1（2026-12-26、Windows x64 / MSVC 19.51 / Ninja / JUCE 9.0.4）
 
 > 旧記録メモ: 初回 Issue #1〜#8 適用検証は `V1.1.1` で実施後、ユーザー指定によりバージョン系列を `V1.5.1`（以降 `1.5.2` / `1.5.3` …）へ統一した。

@@ -1,276 +1,307 @@
 // ==========================================
 // TptFilter/Ladder/TptFilter_Ladder.cpp
+// Model 1 (Moog Ladder V2: 4-stage tanh + asymmetry + bass comp + continuous NR)
+// Model 2 (TB-303 V2: coupled 18nF/33nF ZDF diode ladder + 160 Hz FB HPF)
+// Model 12 (CEM3320), Model 13 (SSM2040), Model 15 (Jupiter)
 // ==========================================
 #include "TptFilter_Ladder.h"
-#include <cmath>
 #include <algorithm>
+#include <cmath>
+#include <cstdint>
+
 namespace TptFilter_Ladder
 {
-    // ============================================================
-    // ADAA (Antiderivative Antialiasing) ヘルパー
-    //
-    // 【原理】
-    //   非線形関数 f(x) = tanh(x) のエイリアスを低減するため、
-    //   連続信号の区間積分を近似する。
-    //
-    //   f の不定積分: F(x) = ∫tanh(x)dx = log(cosh(x))
-    //
-    //   一次 ADAA:
-    //     |x - x_prev| > ε の場合:
-    //       y = (F(x) - F(x_prev)) / (x - x_prev)   [区間平均]
-    //     |x - x_prev| ≤ ε の場合:
-    //       y = tanh((x + x_prev) / 2)               [中点フォールバック]
-    //
-    // 【数値安定化】
-    //   log(cosh(x)) = |x| + log(1 + exp(-2|x|)) - log(2)
-    //   |x| > 12 では exp(-24) < float 精度のため近似値を使用。
-    // ============================================================
-
-    static inline float logCosh(float x) noexcept
+    // Deterministic xorshift32 thermal noise seed in [-1, +1]
+    static inline float nextThermalNoise(uint32_t& rng) noexcept
     {
-        const float ax = std::abs(x);
-        if (ax > 12.0f)
-            return ax - 0.6931471806f;  // log(cosh(x)) ≈ |x| - log(2)
-        return ax + std::log1p(std::exp(-2.0f * ax)) - 0.6931471806f;
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        return (static_cast<float>(rng & 0x00FFFFFFu) * (1.0f / 8388608.0f)) - 1.0f;
     }
 
-    // tanh の一次 ADAA（前サンプル入力 x_prev を渡す）
-    static inline float tanhAdaa(float x, float x_prev) noexcept
+    // Zero-centered asymmetric tanh saturation: f(0) = 0, subtle even-order harmonics when driven
+    static inline float asymTanh(float x, float bias, float tanhBias, float& outSech2) noexcept
     {
-        constexpr float kEps = 1e-4f;
-        const float delta = x - x_prev;
-        if (std::abs(delta) > kEps)
-            return (logCosh(x) - logCosh(x_prev)) / delta;
-        return std::tanh(0.5f * (x + x_prev));
+        const float t = std::tanh(x + bias);
+        outSech2 = 1.0f - t * t;
+        return t - tanhBias;
     }
 
-    // ============================================================
-    // SSM2040 非対称クリップ（各段出力バッファ）
-    //
-    // 【実機の物理特性】
-    //   SSM2040 の各 OTA 段はカレントミラー出力バッファを持ち、
-    //   負方向スイングが約 -500mV でハード飽和する（Q2 カットオフ）。
-    //   正方向はソフト飽和（tanh）。
-    //   4 段全てが電流反転型 OTA のため、奇数段通過後は信号が反転する。
-    //   → 偶数段: 入力負側がクリップ / 奇数段: 入力正側がクリップ（反転後等価）
-    //
-    // 【生成される高調波】
-    //   非対称クリップは偶数次高調波（2nd, 4th…）を主に生成し、
-    //   SSM2040 特有のウォームで倍音豊かな音色の源となる。
-    //
-    // 【係数】
-    //   kHard = 3.0: 約 ±333mV相当（−500mV 実機をノーマライズ）
-    //   正方向 tanh はそのまま使用（ゲイン補正は 1/1 でスケール維持）
-    // ============================================================
+    static inline float asymTanhEval(float x, float bias, float tanhBias) noexcept
+    {
+        return std::tanh(x + bias) - tanhBias;
+    }
+
+    // SSM2040 asymmetric stage buffer clip
     static inline float ssm2040Sat(float x, int stageIdx) noexcept
     {
         constexpr float kHard = 3.0f;
         if ((stageIdx & 1) == 0)
-        {
-            // 偶数段 (0, 2): 負側ハードクリップ、正側 tanh ソフト飽和
-            if (x >= 0.0f)
-                return std::tanh(x);
-            else
-                return x / (1.0f - x * kHard);   // x<0 なので分母 > 1
-        }
+            return (x >= 0.0f) ? std::tanh(x) : (x / (1.0f - x * kHard));
         else
-        {
-            // 奇数段 (1, 3): 正側ハードクリップ、負側 tanh ソフト飽和（反転後等価）
-            if (x <= 0.0f)
-                return -std::tanh(-x);
-            else
-                return x / (1.0f + x * kHard);
-        }
+            return (x <= 0.0f) ? -std::tanh(-x) : (x / (1.0f + x * kHard));
     }
 
-    static inline float tpt1HPF(float x, float& s, float g)
+    static inline float tpt1HPF(float x, float& s, float g) noexcept
     {
-        float v = (x - s) * g / (1.0f + g);
-        float lp = v + s;
+        const float v = (x - s) * g / (1.0f + g);
+        const float lp = v + s;
         s = lp + v;
         return x - lp;
     }
+
+    // =========================================================================
+    // Model 2 (TB-303): Precompute coupled 18nF/33nF tridiagonal Thomas factors
+    //   tau1*s*y1 = (u - y1) + (y2 - y1)    (tau1 = 18/33)
+    //   tau2*s*y2 = (y1 - y2) + (y3 - y2)   (tau2 = 1)
+    //   tau3*s*y3 = (y2 - y3) + (y4 - y3)   (tau3 = 1)
+    //   tau4*s*y4 = (y3 - y4)               (tau4 = 1)
+    // Linearized pole peak sits at w_osc = 1.421 -> scale pole cutoff by 1/1.421.
+    // =========================================================================
     void updateCoeffs(TptFilterState& st)
     {
         if (st.filterModel != 2) return;
-        const float fs = (float)st.sampleRate;
+        const float fs = static_cast<float>(st.sampleRate);
 
-        // =====================================================
-        // Accent モードによる実効カットオフ上方シフト（Phi 関数）
-        //
-        // 実機 TB-303 では Accent トリガー時に MEG エンベロープ電圧が
-        // VCF カットオフ制御電流に加算され、フィルターが高域側にシフトする。
-        // 静的実装ではエンベロープが走らないため、そのピーク効果を
-        // 定常カットオフへの乗算として "投影" する。
-        //
-        // 研究値（Tim Stinchcombe / Open303 解析より）:
-        //   Off  → 1.00× (シフトなし)
-        //   Low  → 1.21× (約 3.2 半音 = Accent ポット中点相当)
-        //   High → 1.56× (約 7.7 半音 = Accent ポット最大相当)
-        // =====================================================
         static constexpr float accentPhi[4] = { 1.0f, 1.21f, 1.56f, 1.56f };
         const float phi = accentPhi[juce::jlimit(0, 3, st.slopeIdx)];
 
-        const float safeFc = std::clamp(st.smoothedDigitalCutoff * phi,
+        constexpr float kDiodeWosc = 1.421f;
+        const float safeFc = std::clamp((st.smoothedDigitalCutoff * phi) / kDiodeWosc,
                                         20.0f, fs * 0.45f);
-        st.diode_g = std::tan(juce::MathConstants<float>::pi * safeFc / fs);
-        st.diode_h = std::tan(juce::MathConstants<float>::pi * 8.0f / fs);
-    }
-    static float processDiodeLadder(int ch, float x, TptFilterState& st)
-    {
-        const float g      = st.diode_g;
-        const float inv1pg = 1.0f / (1.0f + g);
-        const float G      = g * inv1pg;   // = g/(1+g)
-        const float G2     = G * G;
-        const float G3     = G * G2;
-        const float G4     = G * G3;
+        const float gBase = std::tan(juce::MathConstants<float>::pi * safeFc / fs);
+        const float g1 = gBase * (33.0f / 18.0f); // 18 nF vs 33 nF bottom capacitor asymmetry
 
+        st.diode_g1   = g1;
+        st.diode_g    = gBase;
+        st.diode_ghpf = std::tan(juce::MathConstants<float>::pi * 160.0f / fs); // C20/R47 FB HPF
+        st.diode_h    = std::tan(juce::MathConstants<float>::pi * 8.0f   / fs); // Output DC blocker
+
+        // Tridiagonal matrix:
+        //   d = [1+2*g1, 1+2*gBase, 1+2*gBase, 1+gBase]
+        //   c = [-g1, -gBase, -gBase]
+        //   a = [-gBase, -gBase, -gBase]
+        const float d[4] = { 1.0f + 2.0f * g1, 1.0f + 2.0f * gBase, 1.0f + 2.0f * gBase, 1.0f + gBase };
+        const float c[3] = { -g1, -gBase, -gBase };
+        const float a[3] = { -gBase, -gBase, -gBase };
+
+        st.diodeDp[0] = d[0];
+        for (int i = 1; i < 4; ++i)
+        {
+            st.diodeM[i - 1] = a[i - 1] / st.diodeDp[i - 1];
+            st.diodeDp[i] = d[i] - st.diodeM[i - 1] * c[i - 1];
+        }
+
+        // Precompute unit-input open-loop response y_u for rhs = [g1, 0, 0, 0]
+        float rp[4] = { g1, 0.0f, 0.0f, 0.0f };
+        for (int i = 1; i < 4; ++i)
+            rp[i] -= st.diodeM[i - 1] * rp[i - 1];
+
+        st.diodeYu[3] = rp[3] / st.diodeDp[3];
+        for (int i = 2; i >= 0; --i)
+            st.diodeYu[i] = (rp[i] - c[i] * st.diodeYu[i + 1]) / st.diodeDp[i];
+    }
+
+    // =========================================================================
+    // Model 2: TB-303 Coupled Diode Ladder (18nF/33nF + 160 Hz FB HPF + Accent)
+    // =========================================================================
+    static float processDiodeLadder(int ch, float x, TptFilterState& st) noexcept
+    {
         float& s1 = st.zdfState[0][ch][0];
         float& s2 = st.zdfState[0][ch][1];
         float& s3 = st.zdfState[0][ch][2];
         float& s4 = st.zdfState[0][ch][3];
 
-        // ===== Accent による k_max の制御 =====
-        // slopeIdx: 0=Accent Off, 1=Accent Low, 2=Accent High
-        const float k_max = (st.slopeIdx == 0) ? 4.2f
-                          : (st.slopeIdx == 1) ? 4.6f
-                          :                      5.0f;
-        float k = juce::jmap(st.currentResVal, 0.1f, 10.0f, 0.0f, k_max);
-        k = juce::jlimit(0.0f, k_max, k);
+        // Exact k_osc for 18nF/33nF coupled ladder is ~21.56
+        const int accIdx = juce::jlimit(0, 2, st.slopeIdx);
+        const float kMax = (accIdx == 0) ? 18.5f : (accIdx == 1) ? 21.0f : 23.5f;
+        const float accDrive = (accIdx == 0) ? 1.15f : (accIdx == 1) ? 1.55f : 2.10f;
+        const float k = juce::jlimit(0.0f, kMax, juce::jmap(st.currentResVal, 0.1f, 10.0f, 0.0f, kMax));
 
-        // ===== 正規化状態 Si = si/(1+g) =====
-        const float S1 = s1 * inv1pg;
-        const float S2 = s2 * inv1pg;
-        const float S3 = s3 * inv1pg;
-        const float S4 = s4 * inv1pg;
-        const float sigma = G3 * S1 + G2 * S2 + G * S3 + S4;
+        // Deterministic tiny thermal noise seed near self-oscillation (no DC offset)
+        const float noise = (k > 15.0f) ? (nextThermalNoise(st.noiseRng[ch]) * 2.0e-6f) : 0.0f;
+        const float xIn = x * accDrive + noise;
 
-        // ============================================================
-        // Newton-Raphson 陰的ソルバー (TB-303 Diode Ladder)
-        //
-        // 【明示的 ZDF の問題】
-        //   sigma を線形帰還として使用し、各段の tanh を無視した近似。
-        //   自己発振域（k > 4.0）では誤差が特に顕著。
-        //
-        // 【NR が解く方程式】
-        //   u_pre + k · y4_nl(tanh(u_pre)) = x
-        //
-        //   y4_nl は 4 段 ZDF を tanh 付きで通した非線形出力:
-        //     u_sat = tanh(u_pre)
-        //     lp_i  = G · y_{i-1} + S_i   (y_0 := u_sat)
-        //     y_i   = tanh(lp_i)
-        //
-        // 【連鎖律による微分 f'】
-        //   dy4/du_pre = G⁴ · ∏ sech²(各段)
-        //              = G⁴ · (1-u_sat²)·(1-y1²)·(1-y2²)·(1-y3²)·(1-y4²)
-        //
-        //   f'(u_pre) = 1 + k · dy4/du_pre
-        //
-        // 初期推定値 = 明示的 ZDF の解
-        // 3 回反復で通常 10⁻⁶ 以下に収束する。
-        // ============================================================
+        // Zero-input response y_s via precomputed Thomas factors
+        const float c[3] = { -st.diode_g1, -st.diode_g, -st.diode_g };
+        float rp[4] = { s1, s2, s3, s4 };
+        for (int i = 1; i < 4; ++i)
+            rp[i] -= st.diodeM[i - 1] * rp[i - 1];
 
-        // 初期推定値（明示的 ZDF 近似）
-        float u_pre = (x - k * sigma) / (1.0f + k * G4);
-        if (k > 3.5f) u_pre += 1e-5f;  // 自己発振シードノイズ（アナログ回路の熱雑音に相当）
+        float ys[4];
+        ys[3] = rp[3] / st.diodeDp[3];
+        for (int i = 2; i >= 0; --i)
+            ys[i] = (rp[i] - c[i] * ys[i + 1]) / st.diodeDp[i];
 
-        // ============================================================
-        // ハイブリッド ソルバー
-        //
-        // 【NR の自己発振問題】
-        //   x=0（無音）かつ全状態=0 の時、f(u) = u + k·y4(u) = 0 の
-        //   唯一解は u=0。NR は常に trivial 解へ収束し自己発振しない。
-        //
-        // 【解決策】
-        //   k ≤ 4.0（安定域）: NR で高精度な解を求める
-        //   k > 4.0（不安定域）: 明示的 ZDF をそのまま使用
-        //     → 明示的 ZDF の数値誤差がシードとなり limit cycle が成長する
-        // ============================================================
-        if (k <= 4.0f)
+        // 160 Hz feedback-path HPF (C20/R47): y4_hp = (y4 - fbHpfS) / (1 + ghpf)
+        const float invHp = 1.0f / (1.0f + st.diode_ghpf);
+        const float A = k * st.diodeYu[3] * invHp;
+        const float B = xIn - k * (ys[3] - st.diodeFbHpfS[ch]) * invHp;
+
+        // Subtle asymmetric diode saturation (zero-centered: f(0) = 0)
+        constexpr float kBias = 0.03f;
+        const float kTanhBias = 0.0299910032f; // std::tanh(0.03f)
+
+        // Globally convergent NR for v + A * (tanh(v + b) - tanh(b)) = B (f'(v) >= 1.0 always!)
+        float v = B / (1.0f + A);
+        for (int nr = 0; nr < 6; ++nr)
         {
-            for (int nr = 0; nr < 3; ++nr)
-            {
-                const float u_sat = std::tanh(u_pre);
-                const float y1    = std::tanh(G * u_sat + S1);
-                const float y2    = std::tanh(G * y1    + S2);
-                const float y3    = std::tanh(G * y2    + S3);
-                const float y4    = std::tanh(G * y3    + S4);
-
-                const float f = u_pre + k * y4 - x;
-
-                // 連鎖律: dy4/du_pre = G⁴ · ∏ sech²
-                const float dchain = G4
-                    * (1.0f - u_sat * u_sat)
-                    * (1.0f - y1   * y1)
-                    * (1.0f - y2   * y2)
-                    * (1.0f - y3   * y3)
-                    * (1.0f - y4   * y4);
-
-                const float f_prime = 1.0f + k * dchain;
-                if (std::abs(f_prime) < 1e-10f) break;
-                u_pre -= f / f_prime;
-            }
+            float sech2 = 1.0f;
+            const float fVal = v + A * asymTanh(v, kBias, kTanhBias, sech2) - B;
+            const float fPrime = 1.0f + A * sech2;
+            const float dv = std::clamp(fVal / fPrime, -2.0f, 2.0f);
+            v -= dv;
+            if (std::abs(dv) < 1.0e-6f) break;
         }
-        // k > 4.0: 明示的 ZDF の初期推定値をそのまま使用（自己発振維持）
+        const float uNl = asymTanhEval(v, kBias, kTanhBias);
 
-        // ===== NR 収束値で状態を更新（1 回のみ）=====
-        //
-        // 【TB-303 に ADAA を適用しない理由】
-        //   TB-303 Diode Ladder は Stateful System（再帰的帰還フィルター）である。
-        //   ADAA の実体は H_AA1(z) = (1+z⁻¹)/2 という 0.5 サンプル遅延フィルターであり、
-        //   これを帰還ループ内の非線形要素（入力 tanh）に適用すると、
-        //   ループ全体の位相が狂い、4 極ラダーの共振周波数・Q が変化してリップルが発生する。
-        //   （Bilbao et al., "Antiderivative Antialiasing for Stateful Systems", MDPI 2020 参照）
-        //
-        //   Stateful System への ADAA 適用には線形ブランチ全体への同期フィルター挿入が必要で、
-        //   単純な入力 tanh への適用は音響的に正しくない。
-        //   エイリアス抑制は既存の Oversampling (OS) に委ねる。
-        //
-        // ===== 入力段 tanh（NR ソルバーと一致させる）=====
-        //
-        // 【diodeSat strength を入力段に適用しない理由】
-        //   NR ソルバーは tanh(u_pre) で収束解を求めている。
-        //   状態更新で tanh(u_pre * strength) を使うと NR の解と矛盾し、
-        //   フィードバックゲインが変化して自己発振条件（k > 4.0）が
-        //   崩れるため、strength=1.0 の std::tanh を使用する。
-        //   Accent の音色差は k_max（Off=4.2/Low=4.6/High=5.0）によって実現する。
-        //
-        const float u_sat = std::tanh(u_pre);
+        // Coupled stage outputs & TPT integrator state updates
+        float y[4];
+        for (int i = 0; i < 4; ++i)
+        {
+            y[i] = ys[i] + st.diodeYu[i] * uNl;
+            st.zdfState[0][ch][i] = 2.0f * y[i] - st.zdfState[0][ch][i];
+        }
 
-        const float v1 = (u_sat - s1) * G;
-        const float y1 = std::tanh(v1 + s1);
+        // Update 160 Hz feedback-path HPF state (feedback only — output keeps full bass!)
+        const float vh = (y[3] - st.diodeFbHpfS[ch]) * st.diode_ghpf * invHp;
+        const float lph = vh + st.diodeFbHpfS[ch];
+        st.diodeFbHpfS[ch] = lph + vh;
+
+        // Gentle output saturation + 8 Hz DC blocker + smooth gain scaling across k
+        const float ySat = std::tanh(y[3] * (1.0f + k * 0.06f));
+        return tpt1HPF(ySat, st.diodeHpfS[ch], st.diode_h) * 0.9f;
+    }
+
+    // =========================================================================
+    // Model 1 (Moog Ladder V2): Full 4-stage tanh + asymmetry + bass comp + NR
+    // =========================================================================
+    static float processMoogStage(int stage, int ch, float x, TptFilterState& st) noexcept
+    {
+        float& s1 = st.zdfState[stage][ch][0];
+        float& s2 = st.zdfState[stage][ch][1];
+        float& s3 = st.zdfState[stage][ch][2];
+        float& s4 = st.zdfState[stage][ch][3];
+
+        // Subtle analog component mismatch per pole (keeps stereo imaging tight)
+        static constexpr float kMismatch[4] = { 0.994f, 1.005f, 0.997f, 1.003f };
+        // Subtle per-stage bias for warm even-order harmonics (zero-centered at rest)
+        static constexpr float kBias[4]     = { 0.014f, -0.010f, 0.012f, -0.009f };
+        static constexpr float kTanhBias[4] = { 0.013999085f, -0.009999667f, 0.011999424f, -0.008999757f };
+
+        const float gBase = st.g;
+        const float g0 = gBase * kMismatch[0], G0 = g0 / (1.0f + g0), inv0 = 1.0f / (1.0f + g0);
+        const float g1 = gBase * kMismatch[1], G1 = g1 / (1.0f + g1), inv1 = 1.0f / (1.0f + g1);
+        const float g2 = gBase * kMismatch[2], G2 = g2 / (1.0f + g2), inv2 = 1.0f / (1.0f + g2);
+        const float g3 = gBase * kMismatch[3], G3 = g3 / (1.0f + g3), inv3 = 1.0f / (1.0f + g3);
+
+        const float S1 = s1 * inv0;
+        const float S2 = s2 * inv1;
+        const float S3 = s3 * inv2;
+        const float S4 = s4 * inv3;
+
+        const bool twoPole = (st.slopeIdx == 0);
+        const float k = twoPole ? (st.ladderRes * 0.45f) : st.ladderRes; // 2-pole musical peak vs 4-pole self-osc
+
+        // Classic bass compensation (0.45 preserves analog weight without losing Moog punch)
+        constexpr float kBassComp = 0.45f;
+        const float noise = (k > 3.5f) ? (nextThermalNoise(st.noiseRng[ch]) * 2.0e-6f) : 0.0f;
+        const float xComp = x * (1.0f + k * kBassComp) + noise;
+
+        // Continuous Newton-Raphson across full resonance range (NO hybrid step at k = 4.0)
+        float u = xComp - k * (twoPole ? (G1 * S1 + S2) : (G1 * G2 * G3 * S1 + G2 * G3 * S2 + G3 * S3 + S4));
+        const float Gprod = twoPole ? (G0 * G1) : (G0 * G1 * G2 * G3);
+        u /= (1.0f + k * Gprod);
+
+        float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
+        for (int nr = 0; nr < 6; ++nr)
+        {
+            float d0 = 1.0f, d1 = 1.0f, d2 = 1.0f, d3 = 1.0f;
+            t0 = asymTanh(u,             kBias[0], kTanhBias[0], d0);
+            const float lp1 = G0 * t0 + S1;
+            t1 = asymTanh(lp1,           kBias[1], kTanhBias[1], d1);
+            const float lp2 = G1 * t1 + S2;
+            t2 = asymTanh(lp2,           kBias[2], kTanhBias[2], d2);
+
+            float fVal, dChain;
+            if (twoPole)
+            {
+                fVal = u + k * t2 - xComp;
+                dChain = G0 * G1 * d0 * d1 * d2;
+            }
+            else
+            {
+                const float lp3 = G2 * t2 + S3;
+                t3 = asymTanh(lp3,       kBias[3], kTanhBias[3], d3);
+                const float lp4 = G3 * t3 + S4;
+                const float y4 = std::tanh(lp4);
+                const float d4 = 1.0f - y4 * y4;
+                fVal = u + k * y4 - xComp;
+                dChain = G0 * G1 * G2 * G3 * d0 * d1 * d2 * d3 * d4;
+            }
+
+            const float fPrime = 1.0f + k * dChain;
+            const float du = std::clamp(fVal / std::max(1.0e-6f, fPrime), -1.0f, 1.0f);
+            u -= du;
+            if (std::abs(du) < 1.0e-6f) break;
+        }
+
+        // Update 4 nonlinear ZDF states with converged u
+        const float uSat = asymTanhEval(u, kBias[0], kTanhBias[0]);
+        const float v1 = (uSat - s1) * G0;
+        const float y1 = asymTanhEval(v1 + s1, kBias[1], kTanhBias[1]);
         s1 += 2.0f * v1;
 
-        const float v2 = (y1 - s2) * G;
-        const float y2 = std::tanh(v2 + s2);
+        const float v2 = (y1 - s2) * G1;
+        const float y2 = asymTanhEval(v2 + s2, kBias[2], kTanhBias[2]);
         s2 += 2.0f * v2;
 
-        const float v3 = (y2 - s3) * G;
-        const float y3 = std::tanh(v3 + s3);
+        const float v3 = (y2 - s3) * G2;
+        const float y3 = asymTanhEval(v3 + s3, kBias[3], kTanhBias[3]);
         s3 += 2.0f * v3;
 
-        const float v4 = (y3 - s4) * G;
+        const float v4 = (y3 - s4) * G3;
         const float y4 = std::tanh(v4 + s4);
         s4 += 2.0f * v4;
 
-        // ===== 8Hz HPF =====
-        float& hpf_s = st.diodeHpfS[ch];
-        float hpf_out = tpt1HPF(y4, hpf_s, st.diode_h);
-        hpf_out *= 0.95f;
-        return hpf_out;
+        if (twoPole)
+        {
+            if (st.filterType == 0)      return y2;
+            else if (st.filterType == 1) return 2.0f * (y1 - y2);
+            else if (st.filterType == 2) return uSat - 2.0f * y1 + y2;
+            else                         return y2 + (uSat - 2.0f * y1 + y2);
+        }
+        else
+        {
+            if (st.filterType == 0)      return y4;
+            else if (st.filterType == 1) return 4.0f * (y2 - y4);
+            else if (st.filterType == 2) return uSat - 4.0f * y1 + 6.0f * y2 - 4.0f * y3 + y4;
+            else                         return y4 + (uSat - 4.0f * y1 + 6.0f * y2 - 4.0f * y3 + y4);
+        }
     }
+
     float processSample(int channel, float x, TptFilterState& st)
     {
         float out = x;
         const int m = st.filterModel;
         const int ch = channel;
+
         if (m == 2)
         {
             for (int stage = 0; stage < st.currentStages; ++stage)
                 out = processDiodeLadder(ch, out, st);
             return out;
         }
-        if (m == 1 || m == 12 || m == 13 || m == 15)
+
+        if (m == 1)
+        {
+            for (int stage = 0; stage < st.currentStages; ++stage)
+                out = processMoogStage(stage, ch, out, st);
+            return out;
+        }
+
+        if (m == 12 || m == 13 || m == 15)
         {
             for (int stage = 0; stage < st.currentStages; ++stage)
             {
@@ -283,109 +314,54 @@ namespace TptFilter_Ladder
                 float S2 = s2_ * inv1pg;
                 float S3 = s3_ * inv1pg;
                 float S4 = s4_ * inv1pg;
-                const float G  = st.ladderG;  // = g/(1+g)
+                const float G  = st.ladderG;
                 const float G2 = G * G;
                 const float G3 = G * G2;
-                const float G4 = G * G3;
                 float sigma = G3 * S1 + G2 * S2 + G * S3 + S4;
-                float c = out - st.ladderRes * sigma;  // c = x_in - k·sigma
+                float c = out - st.ladderRes * sigma;
+
+                float u_pre = c;
+                if (st.ladderRes > 3.5f) u_pre += 1e-6f;
                 float u;
-                if (m == 1)
-                {
-                    // ============================================================
-                    // Newton-Raphson 陰的ソルバー (Moog Ladder)
-                    //
-                    // 【明示的 ZDF の問題】
-                    //   sigma は状態の線形結合で帰還を近似しており、
-                    //   入力 tanh の非線形性を無視した近似。
-                    //   高レゾナンスで誤差が顕著になる。
-                    //
-                    // 【NR が解く方程式】
-                    //   u_hat + k·G⁴·tanh(u_hat · inv_norm) = c
-                    //   （ここで inv_norm = 1/(1+k·G⁴)、c = x_in - k·sigma）
-                    //
-                    // 【微分（f'）】
-                    //   f'(u_hat) = 1 + k·G⁴·inv_norm·sech²(u_hat·inv_norm)
-                    //
-                    // 初期推定値 = 明示的 ZDF の解（tanh ≈ x 線形近似）
-                    // 3回反復で通常 10⁻⁶ 以下に収束する。
-                    // ============================================================
-                    const float inv_norm = 1.0f / (1.0f + st.ladderRes * G4);
-                    float u_hat = c;
-                    if (st.ladderRes > 3.5f) u_hat += 1e-5f;  // 自己発振シードノイズ
-
-                    // ハイブリッド: ladderRes ≤ 4.0 は NR、> 4.0 は明示的 ZDF
-                    if (st.ladderRes <= 4.0f)
-                    {
-                        for (int nr = 0; nr < 3; ++nr)
-                        {
-                            const float t     = std::tanh(u_hat * inv_norm);
-                            const float sech2 = 1.0f - t * t;
-                            const float f_val = u_hat + st.ladderRes * G4 * t - c;
-                            const float f_prime = 1.0f
-                                + st.ladderRes * G4 * inv_norm * sech2;
-                            if (std::abs(f_prime) < 1e-10f) break;
-                            u_hat -= f_val / f_prime;
-                        }
-                    }
-                    // ladderRes > 4.0: 明示的 ZDF の初期推定値をそのまま使用（自己発振維持）
-
-                    // ADAA: 入力 tanh に適用
-                    const float tanh_input = u_hat * inv_norm;
-                    u = tanhAdaa(tanh_input, st.moogAdaaPrevInput[stage][ch]);
-                    st.moogAdaaPrevInput[stage][ch] = tanh_input;
-                }
+                if (m == 12)
+                    u = std::tanh(u_pre * 1.4f) / 1.4f;
+                else if (m == 13)
+                    u = u_pre;
                 else
-                {
-                    // model 12 / 13 / 15: 明示的 ZDF
-                    float u_pre = c;
-                    if (st.ladderRes > 3.5f) u_pre += 1e-6f;
-                    if (m == 12)
-                    {
-                        // CEM3320: 入力 OTA は対称飽和
-                        // ゲイン 1.4 = Prophet-5 Rev3 / Pro-One 等の入力レベル相当
-                        // LP/BP/HP は外付け部品でチップ能力をフル活用
-                        u = std::tanh(u_pre * 1.4f) / 1.4f;
-                    }
-                    else if (m == 13)
-                    {
-                        // SSM2040: 入力は線形（飽和は各段バッファで発生）
-                        u = u_pre;
-                    }
-                    else
-                    {
-                        // IR3109 (Jupiter-8): ソフトクリップ（OTA 入力差動対）
-                        u = u_pre / (1.0f + std::abs(u_pre * 0.5f));
-                    }
-                }
+                    u = u_pre / (1.0f + std::abs(u_pre * 0.5f));
+
                 float v1 = (u - s1_) * st.ladderG;
                 float y1 = v1 + s1_;
                 if      (m == 13) y1 = ssm2040Sat(y1, 0);
                 else if (m == 15) y1 = std::tanh(y1);
                 st.zdfState[stage][ch][0] = s1_ + 2.0f * v1;
+
                 float v2 = (y1 - s2_) * st.ladderG;
                 float y2 = v2 + s2_;
                 if      (m == 13) y2 = ssm2040Sat(y2, 1);
                 else if (m == 15) y2 = std::tanh(y2);
                 st.zdfState[stage][ch][1] = s2_ + 2.0f * v2;
+
                 float v3 = (y2 - s3_) * st.ladderG;
                 float y3 = v3 + s3_;
                 if      (m == 13) y3 = ssm2040Sat(y3, 2);
                 else if (m == 15) y3 = std::tanh(y3);
                 st.zdfState[stage][ch][2] = s3_ + 2.0f * v3;
+
                 float v4 = (y3 - s4_) * st.ladderG;
                 float y4 = v4 + s4_;
                 if      (m == 13) y4 = ssm2040Sat(y4, 3);
                 else if (m == 15) y4 = std::tanh(y4);
                 st.zdfState[stage][ch][3] = s4_ + 2.0f * v4;
+
                 if (st.slopeIdx == 0) {
-                    if (st.filterType == 0) out = y2;
+                    if (st.filterType == 0)      out = y2;
                     else if (st.filterType == 1) out = 2.0f * (y1 - y2);
                     else if (st.filterType == 2) out = out - 2.0f * y1 + y2;
                     else                         out = y2 + (out - 2.0f * y1 + y2);
                 }
                 else {
-                    if (st.filterType == 0) out = y4;
+                    if (st.filterType == 0)      out = y4;
                     else if (st.filterType == 1) out = 4.0f * (y2 - y4);
                     else if (st.filterType == 2) out = out - 4.0f * y1 + 6.0f * y2 - 4.0f * y3 + y4;
                     else                         out = y4 + (out - 4.0f * y1 + 6.0f * y2 - 4.0f * y3 + y4);

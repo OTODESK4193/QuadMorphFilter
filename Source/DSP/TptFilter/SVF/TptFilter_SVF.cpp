@@ -15,8 +15,25 @@ namespace TptFilter_SVF
         const int m = st.filterModel;
         const int ch = channel;
 
-        // ----- Model 0, 4: Clean SVF / Bitcrush (SVF part) -----
-        if (m == 0 || m == 4)
+        // ----- Model 0: Clean SVF (Vicanek-TPT matched LP + unity-peak BP) -----
+        if (m == 0)
+        {
+            for (int stage = 0; stage < st.currentStages; ++stage)
+            {
+                const float hp = (out - (2.0f * st.R + st.g) * st.s1[stage][ch]
+                    - st.s2[stage][ch]) * st.h;
+                const float bp = st.g * hp + st.s1[stage][ch];
+                const float lp = st.g * bp + st.s2[stage][ch];
+                st.s1[stage][ch] = st.g * hp + bp;
+                st.s2[stage][ch] = st.g * bp + lp;
+                if (st.filterType == 0)      out = lp - st.svfNyqMatch * hp; // Matched LP (DC=1, Nyquist=analog)
+                else if (st.filterType == 1) out = 2.0f * st.R * bp;          // Unity-peak BP (0 dB at fc)
+                else if (st.filterType == 2) out = hp;
+                else                         out = lp + hp;
+            }
+        }
+        // ----- Model 4: Bitcrush (SVF part) -----
+        else if (m == 4)
         {
             for (int stage = 0; stage < st.currentStages; ++stage)
             {

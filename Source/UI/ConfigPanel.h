@@ -1,13 +1,11 @@
 // ==========================================
-// UI/ConfigPanel.h   （V1.1.0 / 旧 OutPanel を再構成）
+// UI/ConfigPanel.h   (V1.5.2: 2-column layout with LIMITER / CLIPPER section)
 //
-// CONFIG タブ。曲づくり中に頻繁には触らない設定をまとめる。
-//   ・MORPH   : Blend / Cutoff Algo / XY Depth（FILTER タブから移設）
-//   ・DISPLAY : カラーテーマ（ヘッダーから移設）
-//   ・QUALITY : オーバーサンプリング
-//   ・プラグイン情報
-//
-// 出力段（Gain / Dry-Wet / Ceiling）は FILTER タブへ移した。
+// CONFIG tab:
+//   LEFT  : MORPH (Blend / Cutoff Algo / XY Depth), DISPLAY (Theme), QUALITY (OS)
+//   RIGHT : LIMITER / CLIPPER (On / Mode / Lookahead / True Peak / Auto Rel /
+//                              Link / Drive / Clip Knee / Release / Ceiling + GR meter)
+//   BOTTOM: Plugin info
 // ==========================================
 #pragma once
 #include <juce_audio_processors/juce_audio_processors.h>
@@ -20,45 +18,68 @@
 
 class QuadMorphFilterAudioProcessor;
 
-class ConfigPanel : public juce::Component
+class ConfigPanel : public juce::Component,
+                    private juce::Timer
 {
 public:
     explicit ConfigPanel(QuadMorphFilterAudioProcessor& p);
-    ~ConfigPanel() override = default;
+    ~ConfigPanel() override;
 
     void paint(juce::Graphics& g) override;
     void resized() override;
 
     void refreshTheme();
 
-    /** テーマが変わったときにエディタ側へ通知する（色の貼り直し用）。
-        ヘッダーにあった themeCombo をここへ移したため、
-        エディタが直接 onChange を持てなくなった分をコールバックで補う。 */
     std::function<void(int)> onThemeChanged;
 
 private:
+    void timerCallback() override;
+
     using SliderAtt = juce::AudioProcessorValueTreeState::SliderAttachment;
-    using ComboAtt = juce::AudioProcessorValueTreeState::ComboBoxAttachment;
+    using ComboAtt  = juce::AudioProcessorValueTreeState::ComboBoxAttachment;
+    using ButtonAtt = juce::AudioProcessorValueTreeState::ButtonAttachment;
 
     QuadMorphFilterAudioProcessor& processor;
 
-    // ---- MORPH ----
+    // ---- LEFT: MORPH ----
     juce::ComboBox morphBlendCombo, cutoffAlgoCombo;
     std::unique_ptr<ComboAtt> morphBlendAtt, cutoffAlgoAtt;
     juce::Slider xyDepthSlider;
     std::unique_ptr<SliderAtt> xyDepthAtt;
 
-    // ---- DISPLAY ----
+    // ---- LEFT: DISPLAY ----
     juce::ComboBox themeCombo;
     std::unique_ptr<ComboAtt> themeAtt;
 
-    // ---- QUALITY ----
+    // ---- LEFT: QUALITY ----
     juce::ComboBox osModeCombo;
     std::unique_ptr<ComboAtt> osModeAtt;
 
-    juce::Rectangle<int> morphHeaderArea, morphRow1, morphRow2;
+    // ---- RIGHT: LIMITER / CLIPPER ----
+    juce::ToggleButton limEnableBtn   { "ON" };
+    juce::ToggleButton limTpBtn       { "TRUE PEAK" };
+    juce::ToggleButton limAutoRelBtn  { "AUTO REL" };
+    juce::ComboBox     limModeCombo;
+    juce::ComboBox     limLookaheadCombo;
+    juce::Slider       limLinkSlider;
+    juce::Slider       limDriveSlider;
+    juce::Slider       limKneeSlider;
+    juce::Slider       limReleaseSlider;
+    juce::Slider       limCeilingSlider;
+
+    std::unique_ptr<ButtonAtt> limEnableAtt, limTpAtt, limAutoRelAtt;
+    std::unique_ptr<ComboAtt>  limModeAtt, limLookaheadAtt;
+    std::unique_ptr<SliderAtt> limLinkAtt, limDriveAtt, limKneeAtt, limReleaseAtt, limCeilingAtt;
+
+    float displayedGrDb = 0.0f;
+
+    juce::Rectangle<int> morphHeaderArea, morphRow1, morphRow2, morphRow3;
     juce::Rectangle<int> displayHeaderArea, displayRowArea;
-    juce::Rectangle<int> qualityHeaderArea, osRowArea, infoArea;
+    juce::Rectangle<int> qualityHeaderArea, osRowArea;
+
+    juce::Rectangle<int> limHeaderArea, limMeterArea;
+    juce::Rectangle<int> limRow1, limRow2, limRow3, limRow4, limStatusArea;
+    juce::Rectangle<int> infoArea;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(ConfigPanel)
 };

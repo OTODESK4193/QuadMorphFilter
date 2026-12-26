@@ -6,6 +6,7 @@
 #pragma once
 #include <juce_audio_basics/juce_audio_basics.h>
 #include <array>
+#include <cstdint>
 #include <vector>
 
 // BiquadCoeffs: DigitalPrecision / Z-Plane で使用
@@ -41,8 +42,14 @@ struct TptFilterState
     float g = 0.0f;
     float R = 0.0f;
     float h = 0.0f;
+    float svfNyqMatch = 0.0f;  // Model 0 Vicanek-TPT matched LP correction
+    float svfPrevG = 0.0f;     // Model 0 subblock g interpolation
+    bool  svfHasPrevG = false;
     float ladderG = 0.0f;
     float ladderRes = 0.0f;
+
+    // 決定論的サーマルノイズ生成器 (Model 1 / 2 自己発振シード)
+    uint32_t noiseRng[2] = { 0x13579BDFu, 0x2468ACE1u };
 
     // ===== SVF 状態変数 =====
     float s1[8][2] = {};
@@ -200,23 +207,17 @@ struct TptFilterState
     // 実空間の周波数依存吸収（空気・素材）を模倣する。
     float fdnLpState[4][2] = {};
 
-    // ===== 【新規追加】TB-303 Diode Ladder 専用 =====
-    // ↑ fdnDelayTimes の直後、AGC の直前に挿入する
-    float diode_g = 0.0f;   // ZDF係数 tan(pi*fc/fs)
-    float diode_h = 0.0f;   // 8Hz HPF係数（固定）
-    float diodeHpfS[2] = {};   // 8Hz HPF 状態変数
-
-    // ===== 【新規追加】前サンプルの y4 を保持 =====
-    // s4（状態変数）ではなく y4（実出力）を
-    // フィードバックに使うために必要
-    float diodePrevY4[2] = {};
-
-    // ===== ADAA (Antiderivative Antialiasing) 用前サンプル入力値 =====
-    // 各 tanh の前サンプル入力 x_prev を保持する。
-    // ADAA 式: y = (log(cosh(x)) - log(cosh(x_prev))) / (x - x_prev)
-    //
-    // Moog (model 1): 入力段 tanh のみ [stage][channel]
-    float moogAdaaPrevInput[8][2] = {};
+    // ===== TB-303 Coupled Diode Ladder (18nF/33nF + 160Hz FB HPF) =====
+    float diode_g1 = 0.0f;       // Stage 1 integrator gain (33/18 * g_base)
+    float diode_g = 0.0f;        // Stages 2-4 integrator gain (g_base)
+    float diode_ghpf = 0.0f;     // ~160 Hz feedback-path HPF (C20/R47)
+    float diode_h = 0.0f;        // 8 Hz output DC blocker HPF
+    float diodeFbHpfS[2] = {};   // 160 Hz feedback HPF state
+    float diodeHpfS[2] = {};     // 8 Hz output HPF state
+    // Precomputed Thomas forward-elimination factors for coupled 4-stage ladder
+    float diodeM[3] = {};
+    float diodeDp[4] = {};
+    float diodeYu[4] = {};       // Open-loop response to unit input u=1
 
     // ===== AGC =====
     float rmsIn[2] = {};

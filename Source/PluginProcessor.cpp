@@ -20,6 +20,32 @@ QuadMorphFilterAudioProcessor::createParameterLayout()
         juce::ParameterID{ "limiterCeiling", 1 }, "Ceiling",
         juce::NormalisableRange<float>(-36.0f, 0.0f, 0.1f), -0.1f));
 
+    // ===== V2.0.0 Limiter / Clipper 拡張パラメータ =====
+    layout.add(std::make_unique<juce::AudioParameterBool>(
+        juce::ParameterID{ "limiterEnabled", 1 }, "Limiter Enable", true));
+    layout.add(std::make_unique<juce::AudioParameterChoice>(
+        juce::ParameterID{ "limiterMode", 1 }, "Limiter Mode",
+        juce::StringArray{ "Limit", "Clip", "Hybrid" }, 2));
+    layout.add(std::make_unique<juce::AudioParameterChoice>(
+        juce::ParameterID{ "limiterLookahead", 1 }, "Limiter Lookahead",
+        juce::StringArray{ "0 ms", "2 ms" }, 1));
+    layout.add(std::make_unique<juce::AudioParameterBool>(
+        juce::ParameterID{ "limiterTruePeak", 1 }, "Limiter True Peak", true));
+    layout.add(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID{ "limiterLink", 1 }, "Limiter Link",
+        juce::NormalisableRange<float>(0.0f, 100.0f, 0.1f), 100.0f));
+    layout.add(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID{ "limiterRelease", 1 }, "Limiter Release",
+        juce::NormalisableRange<float>(5.0f, 500.0f, 0.1f, 0.4f), 60.0f));
+    layout.add(std::make_unique<juce::AudioParameterBool>(
+        juce::ParameterID{ "limiterAutoRel", 1 }, "Limiter Auto Release", true));
+    layout.add(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID{ "limiterDrive", 1 }, "Limiter Drive",
+        juce::NormalisableRange<float>(-12.0f, 24.0f, 0.1f), 0.0f));
+    layout.add(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID{ "limiterKnee", 1 }, "Limiter Clip Knee",
+        juce::NormalisableRange<float>(0.0f, 100.0f, 0.1f), 30.0f));
+
     juce::StringArray waveTypes = {
         "Sine", "SAW", "Pulse", "Random 1", "Random 2", "Noise", "Recording",
         "Smooth Noise", "Spirograph", "Harmonic Swarm", "3D Torus Knot",
@@ -219,6 +245,15 @@ void QuadMorphFilterAudioProcessor::cacheParameterPointers()
     gp.dryWet           = apvts.getRawParameterValue("dryWet");
     gp.masterGain       = apvts.getRawParameterValue("masterGain");
     gp.limiterCeiling   = apvts.getRawParameterValue("limiterCeiling");
+    gp.limiterEnabled   = apvts.getRawParameterValue("limiterEnabled");
+    gp.limiterMode      = apvts.getRawParameterValue("limiterMode");
+    gp.limiterLookahead = apvts.getRawParameterValue("limiterLookahead");
+    gp.limiterTruePeak  = apvts.getRawParameterValue("limiterTruePeak");
+    gp.limiterLink      = apvts.getRawParameterValue("limiterLink");
+    gp.limiterRelease   = apvts.getRawParameterValue("limiterRelease");
+    gp.limiterAutoRel   = apvts.getRawParameterValue("limiterAutoRel");
+    gp.limiterDrive     = apvts.getRawParameterValue("limiterDrive");
+    gp.limiterKnee      = apvts.getRawParameterValue("limiterKnee");
     gp.lfo1en           = apvts.getRawParameterValue("lfo1en");
     gp.lfo1wave         = apvts.getRawParameterValue("lfo1wave");
     gp.lfo2en           = apvts.getRawParameterValue("lfo2en");
@@ -273,8 +308,22 @@ void QuadMorphFilterAudioProcessor::prepareToPlay(double sampleRate, int samples
         buf.setSize(2, samplesPerBlock, false, false, true);
     dryBuffer.setSize(2, samplesPerBlock, false, false, true);
 
-    currentGainReduction[0] = 1.0f;
-    currentGainReduction[1] = 1.0f;
+    masterLimiter.prepare(sampleRate, samplesPerBlock);
+    {
+        MasterLimiter::Params lp;
+        lp.enabled      = gp.limiterEnabled->load() > 0.5f;
+        lp.mode         = juce::roundToInt(gp.limiterMode->load());
+        lp.useLookahead = juce::roundToInt(gp.limiterLookahead->load()) > 0;
+        lp.useTruePeak  = gp.limiterTruePeak->load() > 0.5f;
+        lp.driveDb      = gp.limiterDrive->load();
+        lp.ceilingDb    = gp.limiterCeiling->load();
+        lp.clipKnee     = gp.limiterKnee->load() / 100.0f;
+        lp.stereoLink   = gp.limiterLink->load() / 100.0f;
+        lp.releaseMs    = gp.limiterRelease->load();
+        lp.autoRelease  = gp.limiterAutoRel->load() > 0.5f;
+        masterLimiter.setParams(lp);
+        masterLimiter.reset();
+    }
 
     envFollowerSampleRate = sampleRate;
     envFollowEnvelopeValue = 0.0f;
@@ -330,12 +379,17 @@ void QuadMorphFilterAudioProcessor::prepareToPlay(double sampleRate, int samples
     filterD.setForcedOsFactor(initOsFactor);
 
     const int initLatency = filterA.getOsLatencySamples();
+    const int initLimLat  = masterLimiter.getLatencySamples();
+    const int initTotalLat = initLatency + initLimLat;
+
+    lastOsLatency.store(initLatency, std::memory_order_relaxed);
+    lastLimiterLatency.store(initLimLat, std::memory_order_relaxed);
 
     // prepareToPlay はメッセージ／準備スレッドなのでここは直接通知してよい。
-    // 以降の OS 切替による変化は processBlock → timerCallback 経由で反映される。
-    pendingLatencySamples.store(initLatency, std::memory_order_relaxed);
-    reportedLatencySamples = initLatency;
-    setLatencySamples(initLatency);
+    // 以降の OS / Lookahead 切替による変化は processBlock → timerCallback 経由で反映される。
+    pendingLatencySamples.store(initTotalLat, std::memory_order_relaxed);
+    reportedLatencySamples = initTotalLat;
+    setLatencySamples(initTotalLat);
 }
 
 int QuadMorphFilterAudioProcessor::computeAlignedOsFactor(
@@ -414,11 +468,6 @@ void QuadMorphFilterAudioProcessor::processBlock(juce::AudioBuffer<float>& buffe
     const float dt = numSamples / (float)expectedSampleRate;
 
     bool lfo5Enabled = gp.lfo5en->load() > 0.5f;
-    const float releaseCoef = 1.0f - std::exp(-1.0f / (0.050f * expectedSampleRate));
-    // 【V1.1.0 削除】const float smoothStepPerSample = 1.0f / (0.050f * expectedSampleRate);
-    //   線形スルーリミッタ用の 1 サンプル最大変化量だった。
-    //   1 極指数スムーザ（メンバ smoothCoef）へ置き換えたため不要。
-
     float currentDryWetNormalized = gp.dryWet->load() / 100.0f;
     currentDryWetNormalized = juce::jlimit(0.0f, 1.0f, currentDryWetNormalized);
     float currentMasterGaindB = gp.masterGain->load();
@@ -646,10 +695,25 @@ void QuadMorphFilterAudioProcessor::processBlock(juce::AudioBuffer<float>& buffe
     updateTpt(filterC, 2);
     updateTpt(filterD, 3);
 
-    // ===== レイテンシ変化の検出 & Dry 信号の整数遅延整列 =====
-    // 全 4 フィルターを同じ OS ファクターへ揃えているため、全員同一の整数遅延になる。
+    // ===== Limiter パラメータ反映 & レイテンシ合計通知 =====
+    MasterLimiter::Params limParams;
+    limParams.enabled      = gp.limiterEnabled->load() > 0.5f;
+    limParams.mode         = juce::roundToInt(gp.limiterMode->load());
+    limParams.useLookahead = juce::roundToInt(gp.limiterLookahead->load()) > 0;
+    limParams.useTruePeak  = gp.limiterTruePeak->load() > 0.5f;
+    limParams.driveDb      = gp.limiterDrive->load();
+    limParams.ceilingDb    = currentCeilingdB;
+    limParams.clipKnee     = gp.limiterKnee->load() / 100.0f;
+    limParams.stereoLink   = gp.limiterLink->load() / 100.0f;
+    limParams.releaseMs    = gp.limiterRelease->load();
+    limParams.autoRelease  = gp.limiterAutoRel->load() > 0.5f;
+    masterLimiter.setParams(limParams);
+
     const int currentOsLatency = filterA.getOsLatencySamples();
-    pendingLatencySamples.store(currentOsLatency, std::memory_order_relaxed);
+    const int currentLimLatency = masterLimiter.getLatencySamples();
+    lastOsLatency.store(currentOsLatency, std::memory_order_relaxed);
+    lastLimiterLatency.store(currentLimLatency, std::memory_order_relaxed);
+    pendingLatencySamples.store(currentOsLatency + currentLimLatency, std::memory_order_relaxed);
     applyDryDelay(numChannels, numSamples, currentOsLatency);
 
     // 【V1.1.0 削除】旧 svfQuad.processBuffer(buffer, filterBuffers);
@@ -822,7 +886,6 @@ void QuadMorphFilterAudioProcessor::processBlock(juce::AudioBuffer<float>& buffe
         float wet_amp = juce::dsp::FastMathApproximations::sin(w_rad);
 
         float gainLinear = lastMasterGainLinear;
-        float ceilingLinear = lastCeilingLinear;
 
         for (int ch = 0; ch < numChannels; ++ch)
         {
@@ -832,18 +895,12 @@ void QuadMorphFilterAudioProcessor::processBlock(juce::AudioBuffer<float>& buffe
             if (enC) wet += fCPtrs[ch][i] * lastWMix[2];
             if (enD) wet += fDPtrs[ch][i] * lastWMix[3];
 
-            float gained = (dryPtrs[ch][i] * dry_amp + wet * wet_amp) * gainLinear;
-            float absSignal = std::abs(gained);
-            float targetGr = (absSignal > ceilingLinear) ? ceilingLinear / absSignal : 1.0f;
-
-            if (targetGr < currentGainReduction[ch])
-                currentGainReduction[ch] = targetGr;
-            else
-                currentGainReduction[ch] += releaseCoef * (targetGr - currentGainReduction[ch]);
-
-            outPtrs[ch][i] = gained * currentGainReduction[ch];
+            outPtrs[ch][i] = (dryPtrs[ch][i] * dry_amp + wet * wet_amp) * gainLinear;
         }
     }
+
+    // ===== V2.0.0 Hybrid ADAA1 Clipper + True-Peak Lookahead Stereo Limiter =====
+    masterLimiter.process(outPtrs, numChannels, numSamples);
 }
 
 const juce::String QuadMorphFilterAudioProcessor::getName() const { return "Quad-Morph Filter"; }

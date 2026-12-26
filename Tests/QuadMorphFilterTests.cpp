@@ -29,6 +29,7 @@
 #include "../Source/DSP/TptFilter.h"
 #include "../Source/DSP/TptFilterState.h"
 #include "../Source/DSP/TptFilter/Spectral/TptFilter_Spectral.h"
+#include "../Source/DSP/MasterLimiter.h"
 #include "../Source/PluginProcessor.h"
 #include "../Source/UI/FilterVisualizer.h"
 
@@ -41,6 +42,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <new>
 #include <sstream>
@@ -759,6 +761,7 @@ int main(int argc, char* argv[])
             proc.setRateAndBufferSizeDetails(48000.0, 256);
             proc.prepareToPlay(48000.0, 256);
             setParam(proc.apvts, "osMode", 1.0f);       // Auto
+            setParam(proc.apvts, "limiterLookahead", 0.0f); // 0 ms to isolate OS alignment
             setParam(proc.apvts, "enableA", 1.0f);
             setParam(proc.apvts, "enableB", 1.0f);
             setParam(proc.apvts, "enableC", 0.0f);
@@ -826,6 +829,351 @@ int main(int argc, char* argv[])
             << " peakA=" << peakA << " peakB=" << peakB << " peakDW50=" << peakDry50
             << " dw50Spikes=" << numMajorPeaksDry50 << " procLat=" << procLat;
         failures += reportResult("T8_ISSUE8_OS_LATENCY_ALIGN", pass, oss.str());
+    }
+
+    // ------------------------------------------------------------------------
+    // L1: V2 MasterLimiter Hybrid 2 ms Lookahead + 4x True-Peak + Stereo Link + NaN guard
+    // ------------------------------------------------------------------------
+    {
+        constexpr double fs = 48000.0;
+        const float ceilDb = -0.1f;
+        const float ceilLin = std::pow(10.0f, ceilDb * 0.05f);
+        const float drive = std::pow(10.0f, 6.0f * 0.05f);
+
+        MasterLimiter lim;
+        lim.prepare(fs, 256);
+        MasterLimiter::Params lp;
+        lp.enabled = true;
+        lp.mode = MasterLimiter::ModeLimit;
+        lp.useLookahead = true;
+        lp.useTruePeak = true;
+        lp.driveDb = 0.0f;
+        lp.ceilingDb = ceilDb;
+        lp.stereoLink = 1.0f;
+        lp.releaseMs = 80.0f;
+        lp.autoRelease = true;
+        lim.setParams(lp);
+        lim.reset();
+
+        const int limLat = lim.getLatencySamples();
+
+        // ISP test: 12 kHz + 45 deg at +3 dB true peak
+        juce::AudioBuffer<float> isp(2, 4096);
+        for (int i = 0; i < 4096; ++i)
+        {
+            const float s = static_cast<float>(ceilLin * std::sqrt(2.0) * std::sin(2.0 * kPi * 12000.0 * i / fs + kPi * 0.25));
+            isp.setSample(0, i, s);
+            isp.setSample(1, i, s);
+        }
+        for (int pos = 0; pos < 4096; pos += 256)
+        {
+            float* ptrs[2] = { isp.getWritePointer(0) + pos, isp.getWritePointer(1) + pos };
+            lim.process(ptrs, 2, 256);
+        }
+        // Estimate half-sample peak via 16-tap windowed sinc
+        double maxTp = calcPeak(isp);
+        {
+            double h[16];
+            double hsum = 0.0;
+            for (int k = -7; k <= 8; ++k)
+            {
+                const double t = static_cast<double>(k) - 0.5;
+                const double win = 0.5 - 0.5 * std::cos(2.0 * kPi * (k + 8) / 16.0);
+                h[k + 7] = std::sin(kPi * t) / (kPi * t) * win;
+                hsum += h[k + 7];
+            }
+            for (double& v : h) v /= hsum;
+            const float* p = isp.getReadPointer(0);
+            for (int i = 1024; i < 3500; ++i)
+            {
+                double mid = 0.0;
+                for (int k = -7; k <= 8; ++k) mid += p[i + k] * h[k + 7];
+                maxTp = std::max(maxTp, std::abs(mid));
+            }
+        }
+        const double ispOverDb = 20.0 * std::log10(maxTp / ceilLin);
+
+        // Stereo link test: L = +6dB burst, R = -6dB continuous
+        lim.reset();
+        juce::AudioBuffer<float> st(2, 4096);
+        for (int i = 0; i < 4096; ++i)
+        {
+            const float sn = static_cast<float>(std::sin(2.0 * kPi * 1000.0 * i / fs));
+            st.setSample(0, i, (i >= 1000 && i < 1600) ? (ceilLin * drive * sn) : 0.0f);
+            st.setSample(1, i, 0.5f * ceilLin * sn);
+        }
+        for (int pos = 0; pos < 4096; pos += 256)
+        {
+            float* ptrs[2] = { st.getWritePointer(0) + pos, st.getWritePointer(1) + pos };
+            lim.process(ptrs, 2, 256);
+        }
+        double pkL = 0.0, pkR = 0.0;
+        for (int i = 1350; i < 1550; ++i)
+        {
+            pkL = std::max(pkL, static_cast<double>(std::abs(st.getSample(0, i))));
+            pkR = std::max(pkR, static_cast<double>(std::abs(st.getSample(1, i))));
+        }
+        const double origRatio = (ceilLin * drive) / (0.5 * ceilLin);
+        const double balErrDb = 20.0 * std::log10((pkL / std::max(1e-12, pkR)) / origRatio);
+
+        // NaN / Inf defense
+        lim.reset();
+        float badBufL[64], badBufR[64];
+        std::fill(std::begin(badBufL), std::end(badBufL), 0.1f);
+        std::fill(std::begin(badBufR), std::end(badBufR), 0.1f);
+        badBufL[5] = std::numeric_limits<float>::quiet_NaN();
+        badBufR[6] = std::numeric_limits<float>::infinity();
+        badBufL[7] = -std::numeric_limits<float>::infinity();
+        float* badPtrs[2] = { badBufL, badBufR };
+        lim.process(badPtrs, 2, 64);
+        bool nanSafe = true;
+        for (int i = 0; i < 64; ++i)
+            if (!std::isfinite(badBufL[i]) || !std::isfinite(badBufR[i])) nanSafe = false;
+
+        // Zero-alloc check in steady-state
+        gAllocCount.store(0, std::memory_order_relaxed);
+        gTrackAllocs.store(true, std::memory_order_relaxed);
+        lim.process(badPtrs, 2, 64);
+        gTrackAllocs.store(false, std::memory_order_relaxed);
+        const std::size_t limAllocs = gAllocCount.load(std::memory_order_relaxed);
+
+        const bool pass = (limLat >= 96 && limLat <= 110 && ispOverDb <= 0.15 && std::abs(balErrDb) <= 0.05 && nanSafe && limAllocs == 0);
+        std::ostringstream oss;
+        oss << std::fixed << std::setprecision(3)
+            << "lat=" << limLat << " ISP=" << ispOverDb << "dB LRbalErr=" << balErrDb
+            << "dB nanSafe=" << (nanSafe ? 1 : 0) << " allocs=" << limAllocs;
+        failures += reportResult("L1_MASTER_LIMITER_LA_TP_LINK", pass, oss.str());
+    }
+
+    // ------------------------------------------------------------------------
+    // L2: V2 MasterLimiter Zero-Lat Clip (ADAA1 soft-knee) & Hybrid ceiling
+    // ------------------------------------------------------------------------
+    {
+        constexpr double fs = 48000.0;
+        const float ceilDb = -0.5f;
+        const float ceilLin = std::pow(10.0f, ceilDb * 0.05f);
+        const float drive = std::pow(10.0f, 6.0f * 0.05f);
+
+        auto runClip = [&](float knee)
+        {
+            MasterLimiter lim;
+            lim.prepare(fs, 256);
+            MasterLimiter::Params lp;
+            lp.enabled = true;
+            lp.mode = MasterLimiter::ModeClip;
+            lp.useLookahead = false;
+            lp.clipKnee = knee;
+            lp.ceilingDb = ceilDb;
+            lim.setParams(lp);
+            lim.reset();
+
+            juce::AudioBuffer<float> buf(2, 4096);
+            for (int i = 0; i < 4096; ++i)
+            {
+                const float s = static_cast<float>(ceilLin * drive * std::sin(2.0 * kPi * 5000.0 * i / fs));
+                buf.setSample(0, i, s);
+                buf.setSample(1, i, s);
+            }
+            for (int pos = 0; pos < 4096; pos += 256)
+            {
+                float* ptrs[2] = { buf.getWritePointer(0) + pos, buf.getWritePointer(1) + pos };
+                lim.process(ptrs, 2, 256);
+            }
+            return std::pair<double, int>(calcPeak(buf), lim.getLatencySamples());
+        };
+        auto [pkHard, latHard] = runClip(0.0f);
+        auto [pkSoft, latSoft] = runClip(1.0f);
+
+        // Hybrid 2 ms check
+        MasterLimiter hyb;
+        hyb.prepare(fs, 256);
+        MasterLimiter::Params hp;
+        hp.mode = MasterLimiter::ModeHybrid;
+        hp.useLookahead = true;
+        hp.useTruePeak = true;
+        hp.driveDb = 6.0f;
+        hp.ceilingDb = ceilDb;
+        hp.clipKnee = 0.5f;
+        hyb.setParams(hp);
+        hyb.reset();
+        juce::AudioBuffer<float> hb(2, 2048);
+        for (int i = 0; i < 2048; ++i)
+        {
+            const float s = static_cast<float>(0.8 * std::sin(2.0 * kPi * 1000.0 * i / fs));
+            hb.setSample(0, i, s);
+            hb.setSample(1, i, s);
+        }
+        for (int pos = 0; pos < 2048; pos += 256)
+        {
+            float* ptrs[2] = { hb.getWritePointer(0) + pos, hb.getWritePointer(1) + pos };
+            hyb.process(ptrs, 2, 256);
+        }
+        const double pkHyb = calcPeak(hb);
+        const bool pass = (latHard == 0 && latSoft == 0
+                        && pkHard <= ceilLin + 1e-5
+                        && pkSoft <= ceilLin + 1e-5
+                        && pkHyb  <= ceilLin + 1e-5
+                        && bufferAllFinite(hb));
+        std::ostringstream oss;
+        oss << std::fixed << std::setprecision(4)
+            << "ceil=" << ceilLin << " pkHard=" << pkHard << " pkSoft=" << pkSoft
+            << " pkHyb=" << pkHyb << " clipLat=" << latHard << "/" << latSoft;
+        failures += reportResult("L2_MASTER_LIMITER_CLIP_HYBRID", pass, oss.str());
+    }
+
+    // ------------------------------------------------------------------------
+    // M0: Model 0 Clean SVF (unity passband, Vicanek Nyquist, unity-peak BP)
+    // ------------------------------------------------------------------------
+    {
+        auto runSineGainDb = [](int type, float fc, float res, double testFreq)
+        {
+            auto fp = std::make_unique<TptFilter>();
+            TptFilter& f = *fp;
+            f.prepare(48000.0, 128, 2);
+            f.setOsMode(0);
+            f.setModel(0);
+            f.setType(type);
+            f.setSlope(0);
+            f.setCutoff(fc);
+            f.setResonance(res);
+            juce::AudioBuffer<float> warm(2, 128 * 40);
+            warm.clear();
+            processInBlocks(f, warm, 128);
+            juce::AudioBuffer<float> buf(2, 4096);
+            for (int i = 0; i < 4096; ++i)
+            {
+                const float s = static_cast<float>(0.25 * std::sin(2.0 * kPi * testFreq * i / 48000.0));
+                buf.setSample(0, i, s);
+                buf.setSample(1, i, s);
+            }
+            processInBlocks(f, buf, 128);
+            const double amp = dftAmp(buf.getReadPointer(0), 1024, 2560, testFreq, 48000.0);
+            return 20.0 * std::log10(std::max(1e-9, amp) / 0.25);
+        };
+
+        const double lp100_q07 = runSineGainDb(0, 1000.0f, 0.707f, 100.0);
+        const double lp100_q10 = runSineGainDb(0, 1000.0f, 10.0f,  100.0);
+        const double lp18k_vic = runSineGainDb(0, 12000.0f, 0.707f, 18000.0); // analog = -7.83 dB, old BLT = -15.44 dB
+        const double bp1k_q5   = runSineGainDb(1, 1000.0f, 5.0f,   1000.0);  // unity BP = 0 dB
+        const bool pass = (std::abs(lp100_q10 - lp100_q07) < 0.5
+                        && std::abs(lp18k_vic - (-7.83)) < 1.5
+                        && std::abs(bp1k_q5) < 1.0);
+        std::ostringstream oss;
+        oss << std::fixed << std::setprecision(2)
+            << "passbandDiff=" << (lp100_q10 - lp100_q07) << "dB lp18k=" << lp18k_vic
+            << "dB (analog -7.83) bp1k@Q5=" << bp1k_q5 << "dB";
+        failures += reportResult("M0_CLEAN_SVF_V2", pass, oss.str());
+    }
+
+    // ------------------------------------------------------------------------
+    // M1: Model 1 Moog Ladder V2 (4-stage tanh, bass comp, deterministic NR)
+    // ------------------------------------------------------------------------
+    {
+        auto runMoog = [](float fc, float res, int slope, double sr, bool silence)
+        {
+            auto fp = std::make_unique<TptFilter>();
+            TptFilter& f = *fp;
+            f.prepare(sr, 128, 2);
+            f.setOsMode(1); // Auto 2x OS
+            f.setModel(1);
+            f.setType(0);
+            f.setSlope(slope);
+            f.setCutoff(fc);
+            f.setResonance(res);
+            juce::AudioBuffer<float> warm(2, 128 * 40);
+            warm.clear();
+            processInBlocks(f, warm, 128);
+            f.reset();
+            juce::AudioBuffer<float> buf(2, 4096);
+            for (int i = 0; i < 4096; ++i)
+            {
+                const float s = silence ? 0.0f : static_cast<float>(0.3 * std::sin(2.0 * kPi * 80.0 * i / sr));
+                buf.setSample(0, i, s);
+                buf.setSample(1, i, s);
+            }
+            processInBlocks(f, buf, 128);
+            return buf;
+        };
+
+        auto mLowQ  = runMoog(1000.0f, 0.5f, 1, 48000.0, false);
+        auto mHighQ = runMoog(1000.0f, 6.0f, 1, 48000.0, false);
+        auto mOscA  = runMoog(1000.0f, 10.0f, 1, 48000.0, true);
+        auto mOscB  = runMoog(1000.0f, 10.0f, 1, 48000.0, true);
+        auto m192k  = runMoog(2000.0f, 9.5f, 1, 192000.0, false);
+        auto m2pole = runMoog(1000.0f, 6.0f, 0, 48000.0, false);
+
+        double repDiff = 0.0;
+        for (int i = 0; i < 4096; ++i)
+            repDiff = std::max(repDiff, static_cast<double>(std::abs(mOscA.getSample(0, i) - mOscB.getSample(0, i))));
+
+        const double bassLow  = calcRms(mLowQ, 1024, 2048);
+        const double bassHigh = calcRms(mHighQ, 1024, 2048);
+        const double bassDropDb = 20.0 * std::log10(std::max(1e-9, bassHigh) / std::max(1e-9, bassLow));
+        const bool allFin = bufferAllFinite(mLowQ) && bufferAllFinite(mHighQ) && bufferAllFinite(mOscA)
+                         && bufferAllFinite(m192k) && bufferAllFinite(m2pole);
+        // With bassComp=0.45 + 4-stage tanh, 80 Hz drop is far gentler than uncompensated -10 dB
+        const bool pass = allFin && repDiff == 0.0 && bassDropDb > -6.0;
+        std::ostringstream oss;
+        oss << std::fixed << std::setprecision(2)
+            << "bassDelta(Q6 vs Q0.5)=" << bassDropDb << "dB detDiff=" << repDiff
+            << " oscPk=" << calcPeak(mOscA) << " finite=" << (allFin ? 1 : 0);
+        failures += reportResult("M1_MOOG_LADDER_V2", pass, oss.str());
+    }
+
+    // ------------------------------------------------------------------------
+    // M2: Model 2 TB-303 Coupled 18nF/33nF Diode Ladder + 160 Hz FB HPF
+    // ------------------------------------------------------------------------
+    {
+        auto run303 = [](int accent, float fc, float res, double sr, double freq)
+        {
+            auto fp = std::make_unique<TptFilter>();
+            TptFilter& f = *fp;
+            f.prepare(sr, 128, 2);
+            f.setOsMode(1); // Auto 2x OS
+            f.setModel(2);
+            f.setType(0);
+            f.setSlope(accent);
+            f.setCutoff(fc);
+            f.setResonance(res);
+            juce::AudioBuffer<float> warm(2, 128 * 40);
+            warm.clear();
+            processInBlocks(f, warm, 128);
+            f.reset();
+            juce::AudioBuffer<float> buf(2, 4096);
+            for (int i = 0; i < 4096; ++i)
+            {
+                const float s = static_cast<float>(0.3 * std::sin(2.0 * kPi * freq * i / sr));
+                buf.setSample(0, i, s);
+                buf.setSample(1, i, s);
+            }
+            processInBlocks(f, buf, 128);
+            return buf;
+        };
+
+        auto aOff  = run303(0, 800.0f, 8.0f, 48000.0, 110.0);
+        auto aLow  = run303(1, 800.0f, 8.0f, 48000.0, 110.0);
+        auto aHigh = run303(2, 800.0f, 8.0f, 48000.0, 110.0);
+        auto hiSr  = run303(2, 2000.0f, 10.0f, 192000.0, 220.0);
+        auto bass  = run303(0, 800.0f, 0.5f, 48000.0, 60.0);
+
+        auto maxD = [](const juce::AudioBuffer<float>& a, const juce::AudioBuffer<float>& b)
+        {
+            double mx = 0.0;
+            for (int i = 0; i < a.getNumSamples(); ++i)
+                mx = std::max(mx, static_cast<double>(std::abs(a.getSample(0, i) - b.getSample(0, i))));
+            return mx;
+        };
+        const bool allFin = bufferAllFinite(aOff) && bufferAllFinite(aLow) && bufferAllFinite(aHigh)
+                         && bufferAllFinite(hiSr) && bufferAllFinite(bass);
+        const double d01 = maxD(aOff, aLow);
+        const double d12 = maxD(aLow, aHigh);
+        const double bassRms = calcRms(bass, 1024, 2048);
+        const bool pass = allFin && d01 > 0.02 && d12 > 0.02 && bassRms > 0.05;
+        std::ostringstream oss;
+        oss << std::fixed << std::setprecision(3)
+            << "accDiff(0,1)=" << d01 << " accDiff(1,2)=" << d12
+            << " bass60Rms=" << bassRms << " finite=" << (allFin ? 1 : 0);
+        failures += reportResult("M2_TB303_COUPLED_V2", pass, oss.str());
     }
 
     // ------------------------------------------------------------------------
