@@ -8,7 +8,7 @@
 #include "PresetRandomiser.h"
 
 #ifndef QUADMORPH_VERSION
- #define QUADMORPH_VERSION "1.5.9"
+ #define QUADMORPH_VERSION "2.0.0"
 #endif
 
 namespace
@@ -92,7 +92,7 @@ QuadMorphFilterAudioProcessorEditor::Content::Content(QuadMorphFilterAudioProces
     };
 
     styleHeaderBtn(presetBtn, "PRESET", QMColors::accentFilter,
-        "PRESET  -  open the browser. 200 factory presets in ten categories, plus your "
+        "PRESET  -  open the browser. 224 factory presets in eleven categories, plus your "
         "own saved presets. Click the star to keep a favourite, and a single click loads.");
     styleHeaderBtn(randomBtn, "RANDOM", QMColors::accentMorph,
         "RANDOM  -  build a new patch. It picks one voicing character, spreads the four "
@@ -110,10 +110,10 @@ QuadMorphFilterAudioProcessorEditor::Content::Content(QuadMorphFilterAudioProces
     // 三角は ASCII に無いので fromUTF8 で明示的に組む。
     // （juce::String(const char*) は ASCII 前提で assert するため）
     styleHeaderBtn(prevBtn, juce::String::fromUTF8("\xE2\x97\x80"), QMColors::textDim,
-        "PREVIOUS PRESET  -  step back through the 200 factory presets. "
+        "PREVIOUS PRESET  -  step back through the 224 factory presets. "
         "Wraps around at the start.");
     styleHeaderBtn(nextBtn, juce::String::fromUTF8("\xE2\x96\xB6"), QMColors::textDim,
-        "NEXT PRESET  -  step forward through the 200 factory presets. "
+        "NEXT PRESET  -  step forward through the 224 factory presets. "
         "Wraps around at the end.");
 
     prevBtn.onClick = [this] { stepPreset(-1); };
@@ -163,6 +163,7 @@ void QuadMorphFilterAudioProcessorEditor::Content::openBrowser()
         browser->onSave = [this](const juce::String& n, const juce::String& s) { savePreset(n, s); };
 
         addAndMakeVisible(*browser);
+        browser->refreshTheme();
         resized();
     }
 
@@ -314,6 +315,21 @@ void QuadMorphFilterAudioProcessorEditor::Content::applyTheme(int themeIndex)
     filterPanel.refreshTheme();
     modPanel.refreshTheme();
     configPanel.refreshTheme();
+    if (browser != nullptr)
+        browser->refreshTheme();
+
+    auto refreshHeaderBtn = [](juce::TextButton& b, juce::Colour accent)
+    {
+        b.setColour(juce::TextButton::textColourOffId, accent);
+        b.setColour(juce::TextButton::textColourOnId,
+                    QMColors::isLight ? accent.darker(0.18f) : accent.brighter(0.4f));
+        b.repaint();
+    };
+    refreshHeaderBtn(presetBtn, QMColors::accentFilter);
+    refreshHeaderBtn(randomBtn, QMColors::accentMorph);
+    refreshHeaderBtn(resetBtn,  QMColors::rose);
+    refreshHeaderBtn(prevBtn,   QMColors::textDim);
+    refreshHeaderBtn(nextBtn,   QMColors::textDim);
 
     styleTabs();
     repaintAll(this);

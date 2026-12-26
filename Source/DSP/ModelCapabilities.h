@@ -31,14 +31,14 @@ static inline std::tuple<int, bool, bool, bool, bool> getModelCaps(int m)
     case 22: return { 2, true,  true,  true,  true };  // Modal Resonator: Slope=Q(Low/Mid/High)
                                                         //   Cutoff=基音 / Res=非調波性(Inharmonicity)
     case 24: return { 0, true,  true,  false, false }; // Bode: Up(LP=上側帯域) / Down(BP=下側帯域) の2択のみ
-    case 25: return { 0, true,  true,  true,  true };  // Z-Plane: 12dBのみ
-    case 27: return { 3, true,  false, false, false }; // Nyquist Anti-alias: LP, Slope=Stage数(2/4/6/8段)
+    case 25: return { 3, true,  true,  true,  true };  // Z-Plane: Slope=Vocal/Brass/Glass/Sub-Air
+    case 27: return { 3, true,  true,  true,  false }; // Nyquist AA: Clean/Warm/Bright, Slope=2/4/6/8 stages
                                                         //   Cutoff=カットオフ / Res=Q(段のキャラクター)
 
            // ===== 特殊 =====
     case 14: return { 0, true,  false, true,  false }; // CS-80: LP/HPのみ, 2極固定 (maxSlope=0)
     case 23: return { 3, true,  true,  false, false }; // Waveguide: Type0=Wet, Type1=Mix
-    case 26: return { 3, true,  false, true,  false }; // Phased Array: LP/HP
+    case 26: return { 3, true,  true,  true,  true };  // Phased Array: Blend/Wide/Wet/WideWet
 
            // ===== Phaser =====
     case 8:  return { 3, true,  true,  true,  true };  // Phaser: +FB / -FB / Warm (OTA+stagger) / Wide (stereo)

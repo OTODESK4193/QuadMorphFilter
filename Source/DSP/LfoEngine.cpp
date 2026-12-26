@@ -184,7 +184,7 @@ void LfoEngine::processSingleLfo(int i,
         int   best = (int)prm.rateSync->load();
         float bestErr = std::numeric_limits<float>::max();
 
-        for (int k = 0; k < 21; ++k)
+        for (int k = 0; k < 22; ++k) // 0..21 covers up to 1/32T
         {
             const float err = std::abs(getSyncTime(k, bpm) - targetPeriod);
             if (err < bestErr) { bestErr = err; best = k; }
@@ -556,8 +556,9 @@ float LfoEngine::hermite(float p0, float p1, float p2, float p3, float t)
 // ==========================================
 float LfoEngine::getSyncTime(int selection, double bpm)
 {
-    // ===== 正しい音符計算：1/1 = 全音符（4拍）, 1/2 = 二分音符（2拍）, 1/4 = 四分音符（1拍） =====
-    double beatLen = 60.0 / bpm;  // 1拍の時間
+    // Guard against invalid/zero host BPM (prevents division by zero / inf rate)
+    const double safeBpm = std::max(1.0, bpm);
+    double beatLen = 60.0 / safeBpm;
     if (selection < 10) return (float)(beatLen * std::pow(2.0, 5 - selection));
     if (selection < 16) return (float)(beatLen * std::pow(2.0, 2 - (selection - 10)) * 1.5);
     return (float)(beatLen * std::pow(2.0, 2 - (selection - 16)) * (2.0 / 3.0));
@@ -590,28 +591,65 @@ void LfoEngine::processLFO4(float dt, double bpm)
     float rate = sync ? (1.0f / getSyncTime(rateSync, bpm)) : rateFree;
 
     // ===== 位相更新 =====
-    const float twoPi = 6.283185307f;
-    lfo4State.phase += twoPi * rate * dt;
-    while (lfo4State.phase >= twoPi) lfo4State.phase -= twoPi;
+    const float twoPi = juce::MathConstants<float>::twoPi;
+    const float actualDt = rate * dt;
+    lfo4State.phase += twoPi * actualDt;
+    while (lfo4State.phase >= twoPi)
+    {
+        lfo4State.phase -= twoPi;
+        lfo4State.currentRandom = lfo4State.nextRandom;
+        lfo4State.nextRandom = { lfo4State.rng.nextBool() ? 1.0f : 0.0f,
+                                 lfo4State.rng.nextBool() ? 1.0f : 0.0f };
+        lfo4State.currentRand1 = lfo4State.nextRand1;
+        lfo4State.nextRand1[0] = lfo4State.rng.nextFloat();
+        lfo4State.smoothNx = lfo4State.tNextNx;
+        lfo4State.tNextNx = lfo4State.rng.nextFloat();
+    }
     if (lfo4State.phase < 0.0f) lfo4State.phase += twoPi;
 
     // ===== Fade エンベロープ計算 =====
-    // （Fade パラメータ廃止のため、常に targetFade = 1.0）
-    float targetFade = 1.0f;
-    float fadeCoeff = 1.0f;
-    lfo4State.fadeEnv = lfo4State.fadeEnv * (1.0f - fadeCoeff) + targetFade * fadeCoeff;
+    lfo4State.fadeEnv = 1.0f;
 
-    // ===== Wave計算（Rate変調用） =====
-    // （Phase offset パラメータ廃止のため、phaseVal = 0）
-    float phaseVal = 0.0f;  // phase offset 廃止
-    float pX = lfo4State.phase + phaseVal;
+    // ===== Wave計算（全選択可能波形に対応） =====
+    float pX = lfo4State.phase;
     float tX = pX / twoPi;
-
-    // ノーマライズ
     tX = tX - std::floor(tX);
     if (tX < 0.0f) tX += 1.0f;
 
-    float waveX = evaluateWaveX(wave, pX, tX);
+    float waveX = 0.0f;
+    switch (wave)
+    {
+        case 3: // Random 1
+            waveX = (lfo4State.currentRand1[0]
+                + (lfo4State.nextRand1[0] - lfo4State.currentRand1[0]) * tX) * 2.0f - 1.0f;
+            break;
+        case 4: // Random 2
+            waveX = (lfo4State.currentRandom.x
+                + (lfo4State.nextRandom.x - lfo4State.currentRandom.x) * tX) * 2.0f - 1.0f;
+            break;
+        case 5: // Noise
+            waveX = lfo4State.rng.nextFloat() * 2.0f - 1.0f;
+            break;
+        case 7: // Smooth Noise
+        {
+            const float smT = tX * tX * (3.0f - 2.0f * tX);
+            waveX = (lfo4State.smoothNx
+                + (lfo4State.tNextNx - lfo4State.smoothNx) * smT) * 2.0f - 1.0f;
+            break;
+        }
+        case 16: // Billiard
+            lfo4State.bilX += lfo4State.bilVx * actualDt * 1.5f;
+            if (lfo4State.bilX > 1.0f || lfo4State.bilX < -1.0f)
+            {
+                lfo4State.bilVx *= -1.0f;
+                lfo4State.bilX = juce::jlimit(-1.0f, 1.0f, lfo4State.bilX);
+            }
+            waveX = lfo4State.bilX;
+            break;
+        default:
+            waveX = evaluateWaveX(wave, pX, tX);
+            break;
+    }
     waveX *= lfo4State.fadeEnv;
     if (step) waveX = std::round(waveX * 4.0f) / 4.0f;
 

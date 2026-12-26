@@ -4,6 +4,167 @@ MITOSIS の開発・検証方式に準拠し、実測ログ（`verification/`）
 
 ---
 
+## V2.0.0（2026-12-26、Windows x64 / MSVC 19.51 / Ninja / JUCE 9.0.4）
+
+### 変更対象
+- **バージョン正式確定**：`VERSION` / `ConfigPanel.cpp` / `PluginEditor.cpp` / `README.md` を **`2.0.0`** へ更新。
+- **デフォルトテーマ変更**：`PluginProcessor.cpp` の `colorTheme` 初期値を `6`（`Neon`）→ **`10`（`Ableton Light`）** へ変更し、`ColorPalette.h` の初期値も同期（起動時の暗転フラッシュ防止）。
+- **プリセット拡充（224 種 / 11 カテゴリ）**：`FactoryPresets.cpp` に **`V2 Showcase` 24 種**（LFO1〜5 多彩波形・`1/32T`・Spread・Fade［秒単位 `0.3/0.4/0.6s`］・ENV Attack/Release/Invert・XY Depth・Hybrid リミッター活用、全 26 モデル横断）を追加し、重複・`ModelCapabilities` 不整合 0 件を確認（既存 200 種内の `lfo1fade=250` 等の既知値は互換維持）。
+- **ModPanel UI 微修正**：`ENV FOLLOW` 行の `Attack` / `Release` ラベルが `140ms` 付近で重なるため **`Atk` / `Rel`** に統一（`Sprd` 表記と整合）。
+- **スクリーンショット・マニュアル同期**：実バイナリ起動（新規デフォルト `Ableton Light` / `Glass Cathedral`）から `Source/Assets/{Main_Filter,Mod,Config,PRESET}.jpg`（`1000×700`）を差し替え、`Source/Assets/QuadMorphFilter_UserManual_{JP,EN}.md` を V2.0.0（AGPLv3 / JUCE 9.0.4 / 224 プリセット / 11 テーマ / MasterLimiter）へ同期。
+- **README 全面改訂**：JUCE 9.0.4、全 28 フィルターモデル最新仕様、`MasterLimiter`、19 波形統一 LFO 1〜5＋ENV Attack/Release、11 テーマ（既定 `Ableton Light`）、224 プリセット、削除済み `FilterA_SVF_SIMD` 整理、信号フロー図・Changelog・ライセンス表記を更新。
+- **CPU / RT 安全性最終チェック（全 `Source/DSP/`＋`PluginProcessor.cpp`）**：
+  - オーディオスレッド上のヒープ確保：**0 件**（`createEditor` / `createPluginFilter` のみ）。
+  - ロック・ミューテックス・ファイル I/O：**0 件**。
+  - `juce::ScopedNoDenormals` を `processBlock()` 冒頭に適用済み。
+  - `MasterLimiter`：NaN/Inf サニタイズ、ハードガード、事前確保循環デック（`O(1)` 償却）。
+  - `processSample()` 内の超越関数（`pow/exp/log/tan/sinh/cosh/asinh`）：6 カテゴリ中 **5 ファイルで 0 件**（残存は Model 21 Vactrol LPG のサンプル毎エンベロープ連動 `pow`/`tan` のみ）。
+
+### 静的スキャン（`Tools/static_scan.py`）
+- `String::formatted.*%s` : **0**
+- `UI non-ASCII literals` : **0**
+
+### ビルド・スモーク検証・デプロイ結果
+- `build.ps1 -SetVersion 2.0.0 -SkipCopy -BuildTests` および最終仕上げ後リビルド（`build.ps1 -NoBump -SkipCopy -BuildTests`）：**`BUILD_EXIT=0`**（ログ：[build_v200_final2.log](verification/build_v200_final2.log)）
+- **プロジェクト内 `/W4` 警告：0 件**（MSVC STL 内部 `xutility(5604,5547)` のみ）。
+- Standalone 4 秒スモーク起動：**`SMOKE_EXITED_EARLY=False RESPONDING=True`**
+- `dist\latest\Quad-Morph Filter.vst3`：`7,478,272 B` / `FileVersion=2.0.0`
+- `C:\Program Files\Common Files\VST3\Quad-Morph Filter.vst3`：`7,478,272 B` / `FileVersion=2.0.0`（`ROBOCOPY_EXIT=1`）
+
+### Tracktion `pluginval` 検証（`D:\Tools\pluginval\pluginval.exe`）
+- **Strictness Level 5**（最終 `7,478,272 B` ビルドで再実行）：**`SUCCESS`**（`PLUGINVAL_L5_EXIT=0`、ログ：`verification/v200_pluginval_l5.txt`）
+- **Strictness Level 10**（224 プリセット反映ビルドで実行）：**`SUCCESS`**（`PLUGINVAL_L10_EXIT=0`、ログ：`verification/v200_pluginval_l10.txt`）
+  - Audio processing / Non-releasing audio processing（44.1 / 48 / 96 kHz × 64〜1024）、Automation（sub-block 32）、Plugin state & restoration、Editor / Open editor whilst processing / Editor Automation、Background thread state / Parameter thread safety、Bus layout、**Fuzz parameters** すべて合格。
+
+### 単体テスト（`QuadMorphFilterTests.exe`）— 保留（OS 側ブロック）
+- リンク完了（`7,424,000 B`、全 43 テスト）。V1.5.3〜V1.6.3 と同様に Windows 側で `Access is denied` となるため自動実行はスキップ。
+
+---
+
+## V1.6.3（2026-12-26、Windows x64 / MSVC 19.51 / Ninja / JUCE 9.0.4）
+
+### 変更対象（MOD タブ改善・案 M-B）
+- **`LfoEngine.{h,cpp}`**：
+  - `evaluateWaveX()` を `public static` 化し、LFO1〜4・LFO5 の単一ソース化を実現。
+  - `getSyncTime()` に `bpm` 安全ガード（`std::max(1.0, bpm)`）を追加。
+  - `effectiveSyncIdx` の探索ループを `k < 21` から **`k < 22`** へ修正（末尾 `1/32T` 対応）。
+  - `LFO4` の `processLFO4()` で `Random 1 / Random 2 / Noise / Smooth Noise / Billiard` の状態更新・評価を実装（全選択可能 18 波形に対応）。
+- **`Lfo5Engine.h`**：
+  - 旧 7 波形不一致＋波形 `7..18` の `0.5f` 固定停止を撤廃し、`LfoEngine::evaluateWaveX()` 共有＋真の `Random 1/2 / Noise / Smooth Noise / Billiard` 実装へ刷新。
+  - `Step` モードを選択波形に対する **4 段階量子化**（`round(x * 4) * 0.25`）へ修正。
+  - `computeSyncRate()` に `bpm` 安全ガードを追加、`prepare()` で全内部状態を初期化。
+- **`ModPanel.{h,cpp}`**：
+  - `ENV FOLLOW` 行に **`Attack`（`envFollowattack`）/ `Release`（`envFollowrelease`）** スライダーを追加（`Depth / Attack / Release` を `slot[0..2]` に整列、注釈を `slot[3]` 以降へ移動し重複解消）。
+  - `envFollowdepth` のツールチップ誤表記（LFO4 用オクターブ説明）を修正し、`Attack / Release` ツールチップを追加、`refreshTheme()` に反映。
+  - `timerCallback()` の `Sync` 変化時早期 `return;` を `break;` に変更し、同ティックで変調表示を更新。
+
+### 静的スキャン（`Tools/static_scan.py`）
+- `String::formatted.*%s` : **0**
+- `UI non-ASCII literals` : **0**
+
+### ビルド・スモーク検証・デプロイ結果
+- `build.ps1 -SetVersion 1.6.3 -SkipCopy -BuildTests`：**`BUILD_EXIT=0`**
+- **プロジェクト内 `/W4` 警告：0 件**（MSVC STL 内部 `xutility(5604,5547)` 2 種のみ）。
+- Standalone 4 秒スモーク起動：**`SMOKE_EXITED_EARLY=False RESPONDING=True`**
+- `dist\latest\Quad-Morph Filter.exe`：`7,894,016 B` / `FileVersion=1.6.3`
+- `dist\latest\Quad-Morph Filter.vst3`：`7,444,992 B` / `FileVersion=1.6.3`
+- `C:\Program Files\Common Files\VST3\Quad-Morph Filter.vst3`：`7,444,992 B` / `FileVersion=1.6.3`（`ROBOCOPY_EXIT=1`）
+
+### 単体テスト（`QuadMorphFilterTests.exe`）— 保留（OS 側ブロック）
+- `MOD_LFO4_LFO5_V2` を追加しリンク完了（`7,424,000 B`、全 43 テスト）。
+- V1.5.3〜V1.6.2 と同様に Windows 側で `Access is denied` となるため自動実行はスキップ。
+
+---
+
+## V1.6.2（2026-12-26、Windows x64 / MSVC 19.51 / Ninja / JUCE 9.0.4）
+
+### 変更対象
+- **全 DSP 死にコード削除（A/B/C）＋プロジェクト `/W4` 警告ゼロ化（音・挙動不変）**:
+  - `TptFilterState.h` / `TptFilter.cpp` / `TptFilter_Spectral.cpp`：`comb_ap_state` / `ap_out_prev` / `kilo_h` / `pa_out_prev` / 未使用 `zplaneCoeffs[].h` 代入を削除。
+  - `TptFilter.cpp`：到達不能な `m == 21` および冗長な `m != 14 && m != 21` を削除、`sampleRate` を明示 `float` 化（`C4244` 解消）。
+  - `TptFilter_Spectral.cpp`：Model 24 の到達不能な `st.filterType == 2` を削除。
+  - `TptFilter_Ladder.cpp`：`t0..t3` を NR ループ内スコープへ移動。
+  - `Source/DSP/FilterA_SVF_SIMD.{h,cpp}`：未参照レガシーファイル削除。
+  - `Lfo5Engine.h`：未使用 `prevPhase` 削除（`C4189` 解消）。
+  - `PluginProcessor.cpp`：`procTptIfNeeded` の未使用引数 `model` 削除（`C4100` 解消）、`attackCoeff`/`releaseCoeff` を明示 `float` 化（`C4244` 解消）。
+- **Ableton Light テーマ追加（`idx == 10`、`D:\VST_Project\Wavetable` 準拠・WCAG 監査済み）**:
+  - `ColorPalette.h`：`kNumThemes = 11`、`isLight` フラグ、ライトグレー配色（`bg=0xffd0d1d4`, `panel=0xffe0e1e4`, `well=0xffe9eaed`, `track=0xffb4b6bc`, `text=0xff141518`, `textDim=0xff393c43`）および `panelLine`/`grid` コントラスト強化。
+  - `PresetBrowser.h`：`refreshTheme()` 新設、3 カラム背景色・選択バー・`TextEditor`・ボタン色・枠線のライトテーマ対応。
+  - `QuadMorphLookAndFeel.cpp`：`PopupMenu` ハイライト、`ToggleButton` / `TextEditor` デフォルト色、バー型スライダーの塗り輝度適応テキスト色、ノブ／ボタン／ライブ変調ラインのライトテーマ視認性対応。
+  - `PluginProcessor.cpp` / `PluginEditor.cpp` / `ConfigPanel.cpp` / `FilterVisualizer.cpp` / `XYPadComponent.cpp`：`"Ableton Light"` 選択肢追加（既定 `Neon` 維持）、ヘッダーボタン・`PresetBrowser`・`ToggleButton` のテーマ再適用、グラフ塗り／Solo 主線・ドラッグドットのコントラスト最適化。
+- **MOD タブ検証（読み取り専用・修正案待ち）**: `Lfo5Engine.h` 波形不一致＆7〜18 固定値停止、`LfoEngine.cpp` `k < 21` off-by-one・LFO4 波形フォールバック、`ModPanel.cpp` `envFollowAttack/Release` 未配置・`envFollowDepth` 誤説明などを検出。
+
+### 静的スキャン（`Tools/static_scan.py`）
+- `String::formatted.*%s` : **0**
+- `UI non-ASCII literals` : **0**
+
+### ビルド・スモーク検証・デプロイ結果
+- `build.ps1 -SetVersion 1.6.2 -SkipCopy -BuildTests`：**`BUILD_EXIT=0`**
+- **プロジェクト内 `/W4` 警告：0 件**（MSVC STL 内部 `xutility(5604,5547)` 2 種のみ）。
+- Standalone 4 秒スモーク起動：**`SMOKE_EXITED_EARLY=False RESPONDING=True`**
+- `dist\latest\Quad-Morph Filter.exe`：`7,892,480 B` / `FileVersion=1.6.2`
+- `dist\latest\Quad-Morph Filter.vst3`：`7,442,944 B` / `FileVersion=1.6.2`
+- `C:\Program Files\Common Files\VST3\Quad-Morph Filter.vst3`：`7,442,944 B` / `FileVersion=1.6.2`（`ROBOCOPY_EXIT=1`）
+
+### 単体テスト（`QuadMorphFilterTests.exe`）— 保留（OS 側ブロック）
+- リンク完了（`7,420,928 B`、全 42 テスト）。V1.5.3〜V1.6.1 と同様に Windows 側で `Access is denied` となるため自動実行はスキップ。
+
+---
+
+## V1.6.1（2026-12-26、Windows x64 / MSVC 19.51 / Ninja / JUCE 9.0.4）
+
+### 変更対象
+- **Model 27（Nyquist Anti-alias・案 27-C）**:
+  - 旧同一 Q カスケード（`Res=10, 8段` で +76.3 dB 暴走・`Q=0.707` でカットオフ点 -24.1 dB 肩下がり）および毎サンプル係数再計算を撤廃。
+  - `TptFilterState.h` に `aa_g / aa_R[8] / aa_h[8]` を追加し、`TptFilter_AnalogEmulation::updateCoeffs()`（`TptFilter.cpp` の `setType()` / `updateCoefficients()` ディスパッチへ追加）で昇順 Q の **厳密 Butterworth 極配置（4/8/12/16 次 = 24/48/72/96 dB/oct）** を事前計算。
+  - 純 TPT-BLT 構成により高カットオフでも通過域が完全にフラット（Python 検証 `fc=16kHz, 8段`: `12kHz: 0.00 dB`, `16kHz: -3.01 dB`, `20kHz: -106.68 dB`, `23kHz: -180.00 dB`）。
+  - `Type 0..2` を **`Clean / Warm / Bright`** として解放（`type=0=Clean` で後方互換、`Warm`: 前後段 `tanh(1.25x)/1.25` ソフトニー丸め＋最大 `+7.36 dB`、`Clean`: 最大 `+9.61 dB`、`Bright`: 最終 2 段の角強調＋最大 `+17.40 dB`）。
+- **UI / Visualizer 同期**: `ModelCapabilities.h`（Model 27 `Clean/Warm/Bright` 解放）、`FilterPanel.cpp`（Type 名・説明文更新）、`FilterVisualizer.cpp`（双一次ワーピング Butterworth 曲線同期）。
+- **全 28 モデル死にコード検証（読み取り専用・削除は承認待ち）**: `comb_ap_state` / `ap_out_prev` / `kilo_h` / `pa_out_prev` / `zplaneCoeffs[].h`、`TptFilter.cpp` の到達不能 `m == 21` / `m != 14 && m != 21`、`TptFilter_Spectral.cpp` の到達不能 `filterType == 2`（Model 24）、`FilterA_SVF_SIMD.{h,cpp}`、`Lfo5Engine.h(77)` `prevPhase`、`PluginProcessor.cpp(726)` 未使用引数 `model` を特定。
+
+### 静的スキャン（`Tools/static_scan.py`）
+- `String::formatted.*%s` : **0**
+- `UI non-ASCII literals` : **0**
+
+### ビルド・スモーク検証・デプロイ結果
+- `build.ps1 -SetVersion 1.6.1 -SkipCopy -BuildTests`：**`BUILD_EXIT=0`**（新規 `/W4` 警告 **0**。既存警告のみ）。
+- Standalone 4 秒スモーク起動：**`SMOKE_EXITED_EARLY=False RESPONDING=True`**
+- `dist\latest\Quad-Morph Filter.exe`：`7,891,456 B` / `FileVersion=1.6.1`
+- `dist\latest\Quad-Morph Filter.vst3`：`7,440,896 B` / `FileVersion=1.6.1`
+- `C:\Program Files\Common Files\VST3\Quad-Morph Filter.vst3`：`7,440,896 B` / `FileVersion=1.6.1`（`ROBOCOPY_EXIT=1`）
+
+### 単体テスト（`QuadMorphFilterTests.exe`）— 保留（OS 側ブロック）
+- `M27_NYQUIST_AA_V2` を追加しリンク完了（`7,419,904 B`、全 42 テスト）。
+- V1.5.3〜V1.6.0 と同様に Windows 側で `Access is denied` となるため自動実行はスキップ（数式は Python で確認済み）。
+
+---
+
+## V1.6.0（2026-12-26、Windows x64 / MSVC 19.51 / Ninja / JUCE 9.0.4）
+
+### 変更対象
+- **Model 24（Bode Frequency Shifter・案 24-A）**: `bodeShiftHz` / `bodePhaseInc` を `updateCoeffs()` へ移動して毎サンプル `log10()` × 3 を排除（`TptFilter::updateCoefficients()` ディスパッチに `m == 24` を追加）。中央付近の `0 Hz` デッドゾーンスナップ（`|normalized| < 0.005f`）と、フィードバック経路の 3.5 Hz DC ブロッカー（`ms20DcAlpha` 排他共用、`bodeDcX1/Y1`）を追加。Python 検証で Niemitalo 2 次オールパス対の直交位相誤差最大 **`0.66 deg`**（50 Hz〜18 kHz）を確認。
+- **Model 25（Z-Plane 2D Morph・案 25-C）**: `TptFilterState::ZPlaneMaps` へ 4 種類の 2D マップ（`Slope 0: Vocal` [後方互換], `1: Brass`, `2: Glass`, `3: Sub-Air`）を共有配置。対数領域バイリニア補間（`exp(lerp(log(f/q)))`）、サンプル単位の `g` スムージング（`zp_target_g` + `kiloSmoothCoef` 排他共用、`zpHasPrevG` 管理）、unity-peak BP（`2*cur_R*bp`）を実装。
+- **Model 26（Phased Array・案 26-C）**: 閉形式 1 段 ZDF + 1D 瞬時 NR（`|c*fb| < 0.55 -> F' > 0.45`）へ刷新し、タップ重み和の厳密正規化（`2 / (stages * (stages + 1))`、2/4/8/16 段すべてで合計 `1.000000000000` を Python 検証済み）を適用。`Type 0..3` を **`Blend / Wide / Wet / WideWet`** として全解放（`type=0=Blend` / `type=2=Wet` で既存プリセット完全互換、`Wide` 系は R ch 帰還極性反転によるコーラスレス・ステレオ化）。
+- **UI / Visualizer 同期**: `ModelCapabilities.h`（Model 25/26 全 Type・Slope 解放）、`FilterPanel.cpp`（Model 25 Slope マップ名、Model 26 Type 名、Model 24/25/26 説明更新）、`FilterVisualizer.cpp`（Model 24 ガウス山型＋デッドゾーン、Model 25 `ZPlaneMaps` 共有＋対数補間＋`slopeIdx` 反映、Model 26 `isWet = (t == 2 || t == 3)`）。
+- **テスト補正**: `V1_VISUALIZER_28_MODELS_AUDIT` 内の Model 24 期待周波数（`logCenter = 2.80103` に対する `fc=5000 Hz` シフト後位置）を `1466 / 534 Hz` から正確な `1598.6 / 401.4 Hz` へ修正。
+
+### 静的スキャン（`Tools/static_scan.py`）
+- `String::formatted.*%s` : **0**
+- `UI non-ASCII literals` : **0**
+
+### ビルド・スモーク検証・デプロイ結果
+- `build.ps1 -SetVersion 1.6.0 -SkipCopy -BuildTests`：**`BUILD_EXIT=0`**（新規 `/W4` 警告 **0**。既存警告のみ）。
+- Standalone 4 秒スモーク起動：**`SMOKE_EXITED_EARLY=False RESPONDING=True`**
+- `dist\latest\Quad-Morph Filter.exe`：`7,888,896 B` / `FileVersion=1.6.0`
+- `dist\latest\Quad-Morph Filter.vst3`：`7,438,848 B` / `FileVersion=1.6.0`
+- `C:\Program Files\Common Files\VST3\Quad-Morph Filter.vst3`：`7,438,848 B` / `FileVersion=1.6.0`（`ROBOCOPY_EXIT=1`）
+
+### 単体テスト（`QuadMorphFilterTests.exe`）— 保留（OS 側ブロック）
+- `M24_BODE_V2`、`M25_ZPLANE_4MAPS_V2`、`M26_PHASED_ARRAY_ZDF_V2` を追加しリンク完了（`7,414,784 B`、全 41 テスト）。
+- V1.5.3〜V1.5.9 と同様に Windows 側で `Access is denied` となるため自動実行はスキップ（数式は Python で確認済み）。
+
+---
+
 ## V1.5.9（2026-12-26、Windows x64 / MSVC 19.51 / Ninja / JUCE 9.0.4）
 
 ### 変更対象

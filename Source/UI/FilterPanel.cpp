@@ -69,10 +69,10 @@ namespace
         /* 21 */ "Vactrol LPG  -  Buchla 292 style Both/LP/VCA with nonlinear CdS decay tail.",
         /* 22 */ "Modal Res  -  8 unity-peak resonant bands with Nyquist fade & stereo spread.",
         /* 23 */ "Waveguide  -  Cubic-Lagrange delay loop with detuned mesh & HF damping.",
-        /* 24 */ "Bode Shifter  -  Hilbert frequency shifter.  Res = feedback, for metallic Shepard tones.",
-        /* 25 */ "2D Morph  -  Seven biquads morphed by pole placement. Evolving spectral shapes.",
-        /* 26 */ "Phased Array  -  Multi-stage all-pass stereo decorrelation. Widens without chorusing.",
-        /* 27 */ "Nyquist AA  -  Transparent high-frequency limiter. Tames aliasing and harshness."
+        /* 24 */ "Bode Shifter  -  Niemitalo SSB shifter with 3.5 Hz FB DC blocker.  Res = feedback.",
+        /* 25 */ "2D Morph  -  4 selectable Z-Plane maps (Vocal/Brass/Glass/Sub-Air).  Slope = map.",
+        /* 26 */ "Phased Array  -  ZDF-NR all-pass array (Blend/Wide/Wet/WideWet).  Res = feedback.",
+        /* 27 */ "Nyquist AA  -  Butterworth brickwall (Clean/Warm/Bright) up to 96 dB/oct."
     };
 
     // Res ノブの役割（モデルごとに意味が変わるため個別に用意）
@@ -411,6 +411,8 @@ void FilterPanel::refreshGroupControls(Group& g, const juce::String& suffix, int
         rebuildSlopeDirect({ "Fast", "Mid", "Slow" }, 2);
     else if (modelIdx == 23)                 // Waveguide: Reflections
         rebuildSlopeDirect({ "1x", "2x", "4x", "8x" }, 3);
+    else if (modelIdx == 25)                 // Z-Plane 2D Morph: Map
+        rebuildSlopeDirect({ "Vocal", "Brass", "Glass", "Sub-Air" }, 3);
     else
     {
         // ---- 通常の dB/oct スロープ ----
@@ -461,7 +463,8 @@ void FilterPanel::refreshGroupControls(Group& g, const juce::String& suffix, int
         case 8:  setTypeTexts("+FB", "-FB", "Warm", "Wide");          break; // Phaser
         case 11: setTypeTexts("Lin", "Log", "Mirror", "Rand");         break; // Phase Shift
         case 24: setTypeTexts("Up", "Down", "HP", "Notch");            break; // Bode Shifter
-        case 26: setTypeTexts("Blend", "BP", "Wet", "Notch");          break; // Phased Array
+        case 26: setTypeTexts("Blend", "Wide", "Wet", "WideWet");      break; // Phased Array
+        case 27: setTypeTexts("Clean", "Warm", "Bright", "Notch");     break; // Nyquist AA
         case 21: setTypeTexts("Both", "LP", "VCA", "Notch");         break; // Vactrol LPG
         case 22: setTypeTexts("Wet", "Add", "Sub", "Sat");             break; // Modal Res
         case 4:  setTypeTexts("Warm", "Focus", "Bright", "Hollow");    break; // Bitcrush

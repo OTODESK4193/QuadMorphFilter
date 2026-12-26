@@ -5,7 +5,7 @@
 #include "../PluginProcessor.h"
 
 #ifndef QUADMORPH_VERSION
- #define QUADMORPH_VERSION "1.5.9"
+ #define QUADMORPH_VERSION "2.0.0"
 #endif
 
 namespace
@@ -159,6 +159,13 @@ void ConfigPanel::timerCallback()
 // ==========================================================================
 void ConfigPanel::refreshTheme()
 {
+    for (auto* b : { &limEnableBtn, &limTpBtn, &limAutoRelBtn })
+    {
+        b->setColour(juce::ToggleButton::textColourId, QMColors::text);
+        b->setColour(juce::ToggleButton::tickColourId, QMColors::accentOut);
+        b->setColour(juce::ToggleButton::tickDisabledColourId, QMColors::textDim);
+        b->repaint();
+    }
     xyDepthSlider.setColour(juce::Slider::thumbColourId, QMColors::accentMorph);
     limLinkSlider.setColour(juce::Slider::thumbColourId, QMColors::accentOut);
     limDriveSlider.setColour(juce::Slider::thumbColourId, QMColors::accentOut);

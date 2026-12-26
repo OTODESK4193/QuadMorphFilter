@@ -1,7 +1,7 @@
 # Quad Morph Filter — ユーザーマニュアル 日本語版
 
-**バージョン：v1.0.0**  
-**最終更新：2026年6月6日**  
+**バージョン：v2.0.0**  
+**最終更新：2026年12月26日**  
 **開発元：OTODESK**
 
 ---
@@ -140,8 +140,13 @@ Quad Morph Filter のメインウィンドウは、常時表示される上半�
 | **クリック** | プリセット一覧の ★ | お気に入りに追加／解除 |
 | **右クリック** | ユーザープリセット | 削除メニュー |
 
-> **V1.1.0 での変更:** 背景色をランダム化する *E-ボタン* は廃止しました。
-> 配色は CONFIG タブの 10 種類のカラーテーマから選びます。
+> **V2.0.0 での主な更新:**
+> - **全 28 フィルターモデルの再検証・刷新**（ZDF-NR・2 次 ADAA・8 ライン Givens FDN・厳密 Bessel-Thomson 極・分散 Elliptic 零点・Niemitalo 2 次 Hilbert・4 マップ Z-Plane・Butterworth ブリックウォール等）
+> - **Hybrid Master Limiter / Clipper**（ADAA1 クリッパー＋4× True-Peak＋0/2 ms Lookahead＋Auto Release＋GR メーター）を CONFIG タブに追加
+> - **MOD タブ刷新**（LFO 1〜5 全 19 波形統一、`1/32T` 表示修正、ENV Follow の `Attack / Release` スライダー追加）
+> - **Ableton Light デフォルトテーマ**（全 11 テーマ・ブラウザ/ポップアップ/スライダー視認性を WCAG 監査済み）
+> - **224 ファクトリープリセット**（既存 200 種＋`V2 Showcase` 24 種）
+> - **JUCE 9.0.4** 移行・プロジェクト内 `/W4` 警告 0 件・Tracktion `pluginval` Strictness Level 5 / 10 合格
 
 ---
 
@@ -186,7 +191,7 @@ Quad Morph Filter は、**A、B、C、D の4つのフィルター**を同時に�
 
 実回路シミュレーション。複雑で有機的な響き。
 
-- **Model 10: FDN Reverb** — 4遅延フィードバック。リバーブ兼用
+- **Model 10: FDN Reverb** — 8 ライン cubic-Lagrange FDN＋正規化 8×8 FWHT＋時変 Givens ユニタリ回転（Room/Hall/Cave/Plate）
 - **Model 21: Vactrol LPG** — LED 駆動 LPG。ビンテージなウォーム感
 - **Model 22: Modal Resonator** — 8フォルマント帯域。スピーチライク
 - **Model 27: Nyquist Anti-alias** — 高周波リミッター。エイリアシング抑制
@@ -205,7 +210,7 @@ Quad Morph Filter は、**A、B、C、D の4つのフィルター**を同時に�
 周波数領域加工。高度な音響エンジニアリング。
 
 - **Model 11: Kilo All-Pass** — 16段オールパス。密な位相操作
-- **Model 24: Bode Frequency Shifter** — Hilbert 変換。周波数シフト（±5 kHz）
+- **Model 24: Bode Frequency Shifter** — Niemitalo 2 次 Hilbert 対（SSB 抑圧 >40 dB）・`0 Hz` デッドゾーン・3.5 Hz FB DC ブロッカー（±1 kHz）
 - **Model 25: Z-Plane 2D Morph** — 7ビクワッド配置。Z平面モーフィング
 - **Model 26: Phased Array** — オールパス並列。ステレオ装飾効果
 
@@ -469,7 +474,7 @@ Recording 中に誤った LFO に上書きされることを防ぐため、タ�
 | カテゴリ | 内容 |
 |---|---|
 | **All** | ファクトリーとユーザーの両方 |
-| **Factory** | 内蔵の200プリセットのみ |
+| **Factory** | 内蔵の224プリセットのみ |
 | **User** | 自分で保存したもののみ |
 | **Favorites** | ★を付けたものだけ |
 
@@ -477,9 +482,9 @@ Recording 中に誤った LFO に上書きされることを防ぐため、タ�
 
 お気に入りは `Documents/OTODESK/QuadMorphFilter/Presets/_favorites.txt` に保存され、複数のプラグインインスタンスで共有されます。書き込みのたびにファイルを読み直してマージするので、2つのウィンドウを同時に開いていても片方の追加が消えることはありません。
 
-### 200のファクトリープリセット
+### 224のファクトリープリセット
 
-10カテゴリ × 20種類です。
+11カテゴリ（既存 10 カテゴリ × 20 種類 ＋ **`V2 Showcase` × 24 種類**）。
 
 | カテゴリ | 狙い |
 |---|---|
@@ -493,6 +498,7 @@ Recording 中に誤った LFO に上書きされることを防ぐため、タ�
 | Motion & Morph | Spread や2D波形で4フィルターを回す |
 | FX & Special | Phaser / Bode Shifter / Wavefolder / Phased Array |
 | Bass & Sub | 低域主体。レゾナンス控えめ |
+| **V2 Showcase** | **V2.0.0 の新モデル機能・19波形 LFO1〜5・ENV Attack/Release をフル活用した 24 種** |
 
 ヘッダーの **◀ ▶** で1つずつ順送りできます。端まで行くと折り返します。現在のプリセット名は2つのボタンの間に表示されます。
 
@@ -894,10 +900,11 @@ Input
   ├─ Filter A/B/C/D Dispatch
   ├─ Weight Mix Calculation (enabledCount チェック)
   ├─ Per-Sample Update
-  ├─ Parallel Filter Processing (FilterA_SVF_SIMD + TptFilter ×3)
-  ├─ 4-Filter Weighted Sum
-  ├─ Dry/Wet Smooth Crossfade
-  ├─ Master Gain + Limiter
+  ├─ Parallel Filter Processing (TptFilter ×4 / Aligned OS)
+  ├─ 4-Filter Weighted Sum + Dry Delay Alignment
+  ├─ Dry/Wet Equal-Power Crossfade
+  ├─ Master Gain
+  ├─ Hybrid MasterLimiter (ADAA1 Clipper -> 4x ISP Lookahead Limiter)
   └─ Output
 ```
 
@@ -929,7 +936,7 @@ Input
 
 ## ライセンス
 
-Quad Morph Filter は GPLv3 ライセンスの下で配布されています。
+Quad Morph Filter は **AGPLv3** ライセンスの下で配布されています（JUCE 9.0.4 ベース）。
 
 詳細は README.md 及び LICENSE ファイルを参照してください。
 

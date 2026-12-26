@@ -56,10 +56,20 @@ void QuadMorphLookAndFeel::refreshColours()
     setColour(juce::TextButton::textColourOffId, QMColors::textDim);
     setColour(juce::TextButton::textColourOnId, QMColors::accentFilter);
 
+    setColour(juce::ToggleButton::textColourId, QMColors::text);
+    setColour(juce::ToggleButton::tickColourId, QMColors::accentOut);
+    setColour(juce::ToggleButton::tickDisabledColourId, QMColors::textDim);
+
+    setColour(juce::TextEditor::backgroundColourId, QMColors::well);
+    setColour(juce::TextEditor::textColourId, QMColors::text);
+    setColour(juce::TextEditor::outlineColourId, QMColors::panelLine);
+    setColour(juce::TextEditor::focusedOutlineColourId, QMColors::accentFilter);
+
     setColour(juce::PopupMenu::backgroundColourId, QMColors::panel);
     setColour(juce::PopupMenu::textColourId, QMColors::text);
     setColour(juce::PopupMenu::headerTextColourId, QMColors::textDim);
-    setColour(juce::PopupMenu::highlightedBackgroundColourId, QMColors::track.brighter(0.25f));
+    setColour(juce::PopupMenu::highlightedBackgroundColourId,
+              QMColors::isLight ? QMColors::mint.withAlpha(0.26f) : QMColors::track.brighter(0.25f));
     setColour(juce::PopupMenu::highlightedTextColourId, QMColors::text);
 
     setColour(juce::TooltipWindow::backgroundColourId, QMColors::panel);
@@ -91,6 +101,7 @@ void QuadMorphLookAndFeel::drawLinearSlider(juce::Graphics& g, int x, int y,
     g.fillRoundedRectangle(b, radius);
 
     // --- 塗り ---
+    const float fillAlpha = slider.isEnabled() ? (QMColors::isLight ? 0.85f : 0.62f) : 0.28f;
     const float prop = juce::jlimit(0.0f, 1.0f,
         (float)slider.valueToProportionOfLength(slider.getValue()));
     const float fillW = b.getWidth() * prop;
@@ -101,7 +112,7 @@ void QuadMorphLookAndFeel::drawLinearSlider(juce::Graphics& g, int x, int y,
         // 幅の狭いときに角丸の直径ぶん膨らんで見えるのを防ぐため。
         g.saveState();
         g.reduceClipRegion(b.withWidth(fillW).getSmallestIntegerContainer());
-        g.setColour(accent.withAlpha(slider.isEnabled() ? 0.62f : 0.28f));
+        g.setColour(accent.withAlpha(fillAlpha));
         g.fillRoundedRectangle(b, radius);
         g.restoreState();
     }
@@ -138,7 +149,7 @@ void QuadMorphLookAndFeel::drawLinearSlider(juce::Graphics& g, int x, int y,
         // 変調後の現在位置（明るい実線）
         const float mx = juce::jlimit(b.getX() + 1.0f, b.getRight() - 2.0f,
                                       b.getX() + modW - 1.0f);
-        g.setColour(accent.brighter(0.75f).withAlpha(0.95f));
+        g.setColour((QMColors::isLight ? accent.darker(0.30f) : accent.brighter(0.75f)).withAlpha(0.95f));
         g.fillRect(mx, b.getY() + 1.0f, 1.8f, b.getHeight() - 2.0f);
     }
 
@@ -148,7 +159,10 @@ void QuadMorphLookAndFeel::drawLinearSlider(juce::Graphics& g, int x, int y,
         const float hx = juce::jlimit(b.getX() + 1.0f, b.getRight() - 2.0f,
                                       b.getX() + fillW - 1.0f);
         // 変調中はノブ位置を控えめにして、動いている先端と区別する
-        g.setColour(accent.brighter(modOn ? 0.05f : 0.35f).withAlpha(modOn ? 0.75f : 1.0f));
+        const auto handleCol = QMColors::isLight
+            ? accent.darker(modOn ? 0.15f : 0.30f)
+            : accent.brighter(modOn ? 0.05f : 0.35f);
+        g.setColour(handleCol.withAlpha(modOn ? 0.75f : 1.0f));
         g.fillRect(hx, b.getY() + 1.5f, 1.6f, b.getHeight() - 3.0f);
     }
 
@@ -187,12 +201,17 @@ void QuadMorphLookAndFeel::drawLinearSlider(juce::Graphics& g, int x, int y,
         g.drawText(valTxt, textArea, juce::Justification::centredRight, false);
     };
 
-    // 塗られている領域 → 背景色の文字
+    // 塗られている領域 → 塗りの輝度に応じて高コントラスト色を選択
     if (fillW > 0.5f)
     {
+        const auto fillCol = QMColors::track.interpolatedWith(accent, fillAlpha);
+        const bool isDarkFill = fillCol.getPerceivedBrightness() < 0.52f;
+        const auto onFillVal  = QMColors::isLight
+            ? (isDarkFill ? juce::Colours::white : QMColors::text)
+            : QMColors::bg;
         g.saveState();
         g.reduceClipRegion(b.withWidth(fillW).getSmallestIntegerContainer());
-        drawPair(QMColors::bg.withAlpha(0.72f), QMColors::bg);
+        drawPair(onFillVal.withAlpha(0.84f), onFillVal);
         g.restoreState();
     }
 
@@ -239,7 +258,7 @@ void QuadMorphLookAndFeel::drawRotarySlider(juce::Graphics& g, int x, int y,
     if (!slider.isEnabled())    accent = QMColors::textDim;
 
     // 1) トラック（1px 落とした影で彫り込み感を出す）
-    g.setColour(QMColors::bg.darker(0.35f));
+    g.setColour(QMColors::isLight ? QMColors::text.withAlpha(0.14f) : QMColors::bg.darker(0.35f));
     g.drawEllipse(rx, ry + 1.0f, rw, rw, arcT);
     g.setColour(QMColors::track);
     g.drawEllipse(rx, ry, rw, rw, arcT);
@@ -272,13 +291,13 @@ void QuadMorphLookAndFeel::drawRotarySlider(juce::Graphics& g, int x, int y,
     juce::Path arc;
     arc.addArc(rx, ry, rw, rw, rotaryStartAngle, angle, true);
 
-    juce::ColourGradient grad(accent.darker(0.35f), rx, cy,
-                              accent.brighter(0.60f), rx + rw, cy, false);
+    juce::ColourGradient grad(accent.darker(QMColors::isLight ? 0.22f : 0.35f), rx, cy,
+                              QMColors::isLight ? accent.brighter(0.15f) : accent.brighter(0.60f), rx + rw, cy, false);
     g.setGradientFill(grad);
     g.strokePath(arc, juce::PathStrokeType(arcT,
         juce::PathStrokeType::mitered, juce::PathStrokeType::butt));
 
-    g.setColour(accent.withAlpha(0.15f));
+    g.setColour(accent.withAlpha(QMColors::isLight ? 0.12f : 0.15f));
     g.strokePath(arc, juce::PathStrokeType(arcT + 5.0f,
         juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
 
@@ -297,7 +316,7 @@ void QuadMorphLookAndFeel::drawRotarySlider(juce::Graphics& g, int x, int y,
             ? (double)props.getWithDefault("qmModValue", slider.getValue())
             : slider.getValue();
 
-        g.setColour(modOn ? accent.brighter(0.45f) : QMColors::text);
+        g.setColour(modOn ? (QMColors::isLight ? accent.darker(0.25f) : accent.brighter(0.45f)) : QMColors::text);
         g.setFont(QMFonts::mono(juce::jlimit(9.5f, 13.0f, radius * 0.42f), true));
         g.drawText(QMUI::formatValue(shown, QMUI::unitOf(slider)),
                    juce::Rectangle<float>(cx - radius, cy - radius * 0.45f,
@@ -317,7 +336,7 @@ void QuadMorphLookAndFeel::drawRotarySlider(juce::Graphics& g, int x, int y,
 
         g.setColour(accent.withAlpha(0.30f));
         g.fillEllipse(dx - 5.0f, dy - 5.0f, 10.0f, 10.0f);
-        g.setColour(accent.brighter(0.7f));
+        g.setColour(QMColors::isLight ? accent.darker(0.25f) : accent.brighter(0.7f));
         g.fillEllipse(dx - 2.6f, dy - 2.6f, 5.2f, 5.2f);
     }
 }
@@ -401,7 +420,7 @@ void QuadMorphLookAndFeel::drawButtonBackground(juce::Graphics& g, juce::Button&
         g.fillRoundedRectangle(b, radius);
     }
 
-    g.setColour(isOn ? accent.withAlpha(0.9f) : QMColors::panelLine.withAlpha(0.45f));
+    g.setColour(isOn ? accent.withAlpha(0.9f) : QMColors::panelLine.withAlpha(QMColors::isLight ? 0.85f : 0.45f));
     g.drawRoundedRectangle(b.reduced(0.5f), radius, isOn ? 1.2f : 1.0f);
 }
 

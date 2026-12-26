@@ -115,7 +115,9 @@ ModPanel::ModPanel(QuadMorphFilterAudioProcessor& p)
 
         styleToggle(env.enableButton, "ENV FOLLOW", accent, "envFollowen", env.eAtt);
         styleToggle(env.invertButton, "Invert", accent, "envFollowinvert", env.invAtt);
-        styleBar(env.depthSlider, "Depth", QMUI::Unit::Pct, accent, "envFollowdepth", env.depthAtt);
+        styleBar(env.depthSlider,   "Depth",   QMUI::Unit::Pct, accent, "envFollowdepth",   env.depthAtt);
+        styleBar(env.attackSlider,  "Atk",     QMUI::Unit::Ms,  accent, "envFollowattack",  env.attackAtt);
+        styleBar(env.releaseSlider, "Rel",     QMUI::Unit::Ms,  accent, "envFollowrelease", env.releaseAtt);
     }
 
     startTimerHz(8);
@@ -160,6 +162,15 @@ void ModPanel::styleBar(juce::Slider& s, const juce::String& name, QMUI::Unit un
         QMUI::setInfo(s, "FILTER SPREAD  -  phase offset applied per filter, so A, B, C and D "
                          "rise in sequence rather than together. Works on the periodic "
                          "waveforms only.");
+    else if (paramId == "envFollowdepth")
+        QMUI::setInfo(s, "DEPTH  -  how strongly the input level drives Filter A's cutoff "
+                         "(0 to 100%).");
+    else if (paramId == "envFollowattack")
+        QMUI::setInfo(s, "ATTACK  -  how quickly the envelope follower responds to rising "
+                         "input levels (1 to 500 ms).");
+    else if (paramId == "envFollowrelease")
+        QMUI::setInfo(s, "RELEASE  -  how quickly the envelope follower recovers when the "
+                         "input level falls (1 to 500 ms).");
     else if (paramId.endsWith("depth"))
         QMUI::setInfo(s, "DEPTH  -  modulation amount in octaves. At 4x the target LFO can "
                          "run up to sixteen times faster or slower.");
@@ -261,7 +272,7 @@ void ModPanel::timerCallback()
         {
             lastSyncState[i] = now;
             resized();
-            return;
+            break;
         }
     }
 
@@ -445,7 +456,8 @@ void ModPanel::refreshTheme()
             b->setColour(juce::TextButton::textColourOnId, ae);
             b->setColour(juce::TextButton::textColourOffId, QMColors::textDim);
         }
-        env.depthSlider.setColour(juce::Slider::thumbColourId, ae);
+        for (auto* s : { &env.depthSlider, &env.attackSlider, &env.releaseSlider })
+            s->setColour(juce::Slider::thumbColourId, ae);
     }
 
     repaint();
@@ -565,9 +577,9 @@ void ModPanel::resized()
         env.invertButton.setBounds(L.wave.withSizeKeepingCentre(kSmallW + 18, QMUI::kCtrlH)
                                        .withX(L.wave.getX()));
 
-        // Depth は 2 スロット分の幅を使ってゆったり見せる
-        auto depthArea = L.slot[0].getUnion(L.slot[1]);
-        env.depthSlider.setBounds(depthArea.withSizeKeepingCentre(depthArea.getWidth(), QMUI::kBarH));
+        env.depthSlider.setBounds(L.slot[0].withSizeKeepingCentre(L.slot[0].getWidth(), QMUI::kBarH));
+        env.attackSlider.setBounds(L.slot[1].withSizeKeepingCentre(L.slot[1].getWidth(), QMUI::kBarH));
+        env.releaseSlider.setBounds(L.slot[2].withSizeKeepingCentre(L.slot[2].getWidth(), QMUI::kBarH));
     }
 }
 
@@ -626,8 +638,8 @@ void ModPanel::paint(juce::Graphics& g)
     {
         if (row.isEmpty()) return;
         const auto L = layoutRow(row);
-        auto r = juce::Rectangle<int>(L.slot[2].getX(), row.getY(),
-                                      row.getRight() - L.slot[2].getX(), row.getHeight());
+        auto r = juce::Rectangle<int>(L.slot[3].getX(), row.getY(),
+                                      row.getRight() - L.slot[3].getX(), row.getHeight());
         g.drawText(text, r, juce::Justification::centredRight, false);
     };
 

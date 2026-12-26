@@ -3,6 +3,8 @@
 // juce_audio_processors を明示的にインクルードする
 // （従来は PluginProcessor.h 側のインクルード順に依存していた）。
 #include <juce_audio_processors/juce_audio_processors.h>
+#include "LfoEngine.h"
+#include <algorithm>
 #include <cmath>
 #include <array>
 #include <atomic>
@@ -10,14 +12,18 @@
 class Lfo5Engine
 {
 public:
-    // LFO5 は位相を dt（ブロック長の秒数）で進めるため、サンプルレート自体は
-    // 使用しない。呼び出し側との互換のため引数は残すが値は保持しない。
-    // 【V1.1.0】旧実装のメンバ sampleRate は代入されるだけで一度も読まれて
-    // いなかったため削除した。
     void prepare(double /*newSampleRate*/)
     {
         phase = 0.0f;
         output = 0.0f;
+        currentRand = 0.5f;
+        nextRand = 0.5f;
+        currentRand2 = 0.5f;
+        nextRand2 = 0.5f;
+        smoothN = 0.5f;
+        tNextN = 0.5f;
+        bilX = 0.0f;
+        bilVx = 1.3f;
     }
 
     // ===== パラメータポインタのキャッシュ =====
@@ -74,31 +80,30 @@ public:
         }
 
         // ===== Phase アップデート =====
-        float prevPhase = phase;
-        phase += rate * dt;
-        if (phase >= 1.0f)
+        const float actualDt = rate * dt;
+        phase += actualDt;
+        while (phase >= 1.0f)
         {
             phase -= 1.0f;
-            randomValue = rng.nextFloat();  // サイクル開始時に新しいランダム値を生成
+            currentRand = nextRand;
+            nextRand = rng.nextFloat();
+            currentRand2 = nextRand2;
+            nextRand2 = rng.nextBool() ? 1.0f : 0.0f;
+            smoothN = tNextN;
+            tNextN = rng.nextFloat();
         }
-        else if (phase < 0.0f)
-        {
-            phase += 1.0f;
-            randomValue = rng.nextFloat();  // サイクル開始時に新しいランダム値を生成
-        }
+        if (phase < 0.0f)
+            phase = phase - std::floor(phase);
 
-        // ===== Wave 形を計算 =====
+        // ===== Wave 形を計算（LFO1-4 と同じ 19 波形定義に統一）=====
         int waveType = (int)prm.wave->load();
         bool stepMode = prm.step->load() > 0.5f;
 
-        float baseOutput = computeWave(phase, waveType);
+        float baseOutput = computeWave(phase, waveType, actualDt);
 
-        // ===== Step Mode =====
+        // ===== Step Mode（選択波形の 4 段階量子化）=====
         if (stepMode)
-        {
-            baseOutput = std::floor(phase * 4.0f) / 4.0f;  // 4-step quantize
-            baseOutput = (baseOutput < 0.5f) ? 0.0f : 1.0f;  // Binary
-        }
+            baseOutput = std::round(baseOutput * 4.0f) * 0.25f;
 
         // ===== Min/Max 範囲を適用 (0.0 ~ 1.0 の output を Min～Max 範囲にマップ) =====
         float minVal = prm.minVal->load() / 100.0f;
@@ -133,13 +138,15 @@ private:
     float phase = 0.0f;
     float output = 0.0f;
     juce::Random rng;
-    float randomValue = 0.5f;
+    float currentRand = 0.5f, nextRand = 0.5f;
+    float currentRand2 = 0.5f, nextRand2 = 0.5f;
+    float smoothN = 0.5f, tNextN = 0.5f;
+    float bilX = 0.0f, bilVx = 1.3f;
 
     float computeSyncRate(int selection, float bpm)
     {
-        // ===== 正しい音符計算：1/1 = 全音符（4拍）, 1/2 = 二分音符（2拍）, 1/4 = 四分音符（1拍） =====
-        // getLfoEngine::getSyncTime() をベースに、rate（周波数）を返す
-        double beatLen = 60.0 / bpm;  // 1拍の時間
+        const double safeBpm = std::max(1.0, static_cast<double>(bpm));
+        double beatLen = 60.0 / safeBpm;
         float beatTime = 0.0f;
 
         if (selection < 10)
@@ -152,52 +159,43 @@ private:
         return (beatTime > 0.0f) ? (1.0f / beatTime) : 1.0f;
     }
 
-    float computeWave(float p, int waveType)
+    float computeWave(float t, int waveType, float actualDt)
     {
-        // p: 0.0 ~ 1.0
+        // t: 0.0 ~ 1.0, matches ModPanel::kWaveNames indices 0..18
         switch (waveType)
         {
-            case 0:  // Sine
-                return 0.5f + 0.5f * std::sin(p * 6.28318f);
+            case 3: // Random 1 (linear per-cycle random)
+                return juce::jlimit(0.0f, 1.0f, currentRand + (nextRand - currentRand) * t);
 
-            case 1:  // Triangle
+            case 4: // Random 2 (binary endpoints interpolated)
+                return juce::jlimit(0.0f, 1.0f, currentRand2 + (nextRand2 - currentRand2) * t);
+
+            case 5: // Noise
+                return rng.nextFloat();
+
+            case 6: // Recording (disabled in UI for LFO5)
+                return 0.5f;
+
+            case 7: // Smooth Noise (Hermite-interpolated random targets)
             {
-                float tri = (p < 0.5f) ? (p * 4.0f) : (2.0f - p * 4.0f);
-                return juce::jlimit(0.0f, 1.0f, tri);
+                const float smT = t * t * (3.0f - 2.0f * t);
+                return juce::jlimit(0.0f, 1.0f, smoothN + (tNextN - smoothN) * smT);
             }
 
-            case 2:  // Square
-                return (p < 0.5f) ? 1.0f : 0.0f;
+            case 16: // Billiard
+                bilX += bilVx * actualDt * 1.5f;
+                if (bilX > 1.0f || bilX < -1.0f)
+                {
+                    bilVx *= -1.0f;
+                    bilX = juce::jlimit(-1.0f, 1.0f, bilX);
+                }
+                return 0.5f + 0.5f * bilX;
 
-            case 3:  // Sawtooth
-                return p;
-
-            case 4:  // Random (held per-cycle)
-                return randomValue;
-
-            case 5:  // Billiard (復帰的ノイズ)
-                return billiardNoise(p);
-
-            case 6:  // SmoothNoise
-                return smoothNoise(p);
-
-            default:
-                return 0.5f;
+            default: // Shared periodic waves: 0,1,2,8..15,17,18
+            {
+                const float p = t * juce::MathConstants<float>::twoPi;
+                return juce::jlimit(0.0f, 1.0f, 0.5f + 0.5f * LfoEngine::evaluateWaveX(waveType, p, t));
+            }
         }
-    }
-
-    float billiardNoise(float p)
-    {
-        // 疑似ランダム: sin の組み合わせ
-        float val = std::sin(p * 12.566f) * std::sin(p * 7.123f);
-        return 0.5f + 0.5f * val;
-    }
-
-    float smoothNoise(float p)
-    {
-        // Hermite スムージング
-        float t = p;
-        float smooth = t * t * (3.0f - 2.0f * t);
-        return smooth;
     }
 };

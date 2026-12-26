@@ -103,6 +103,9 @@ public:
     // Spread>0 のとき mod4[i][f] がフィルターごとに異なる位相の波形値になる
     bool isSpreadActive(int idx) const { return idx >= 0 && idx < 3 && spreadActive[idx]; }
 
+    /** Shared periodic waveform evaluator (X axis in [-1, 1]) used by LFO1-4 and LFO5. */
+    static float evaluateWaveX(int wave, float p, float t);
+
     // ===== LFO4 レート変調の状態（UI 表示用）=====
     // 【V1.1.0 追加】LFO4 は LFO1/2/3 のレートを 2^(waveX*depth) 倍する。
     // UI 側でレートスライダーとレート表示を動かすために公開する。
@@ -217,10 +220,6 @@ private:
     // ===== ヘルパー =====
     static float getSyncTime(int selection, double bpm);
     static float hermite(float p0, float p1, float p2, float p3, float t);
-
-    // Filter Phase Spread 用: 単一位相でのX軸波形値を返す補助関数
-    // 周期的な数式波形にのみ対応（Billiard/SmoothNoise/Recording等のステートフル波形は非対応）
-    static float evaluateWaveX(int wave, float p, float t);
 
     // 1つのLFOを処理する内部メソッド
     void processSingleLfo(int index,

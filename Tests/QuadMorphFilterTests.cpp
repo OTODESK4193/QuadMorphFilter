@@ -2072,6 +2072,246 @@ int main(int argc, char* argv[])
     }
 
     // ------------------------------------------------------------------------
+    // M24: Bode Shifter V2 (0 Hz deadzone snap + FB DC blocker + SSB rejection)
+    // ------------------------------------------------------------------------
+    {
+        auto runM24 = [](int type, float fc, float res, double freq, int n)
+        {
+            auto fp = std::make_unique<TptFilter>();
+            TptFilter& f = *fp;
+            f.setOsMode(0);
+            f.setModel(24);
+            f.setType(type);
+            f.setCutoff(fc);
+            f.setResonance(res);
+            f.prepare(48000.0, 128, 2);
+            juce::AudioBuffer<float> buf(2, n);
+            for (int i = 0; i < n; ++i)
+            {
+                const float s = static_cast<float>(0.35 * std::sin(2.0 * kPi * freq * i / 48000.0));
+                buf.setSample(0, i, s);
+                buf.setSample(1, i, s);
+            }
+            processInBlocks(f, buf, 128);
+            return buf;
+        };
+        auto dzUp = runM24(0, 632.4555f, 0.1f, 1000.0, 4096);
+        auto dzDn = runM24(1, 632.4555f, 0.1f, 1000.0, 4096);
+        double dzDiff = 0.0;
+        for (int i = 1024; i < 4096; ++i)
+            dzDiff = std::max(dzDiff, static_cast<double>(std::abs(dzUp.getSample(0, i) - dzDn.getSample(0, i))));
+
+        auto fbHi = runM24(0, 3000.0f, 9.0f, 440.0, 8192);
+        double dc = 0.0;
+        for (int i = 4096; i < 8192; ++i) dc += fbHi.getSample(0, i);
+        dc = std::abs(dc / 4096.0);
+
+        auto ssb = runM24(0, 1200.0f, 0.1f, 1000.0, 8192);
+        const double logMin = std::log10(20.0), logMax = std::log10(20000.0);
+        const double logCtr = 0.5 * (logMin + logMax);
+        const double shiftHz = ((std::log10(1200.0) - logCtr) / (logMax - logCtr)) * 1000.0;
+        const double wantAmp = dftAmp(ssb.getReadPointer(0), 2048, 4096, 1000.0 + shiftHz, 48000.0);
+        const double leakAmp = dftAmp(ssb.getReadPointer(0), 2048, 4096, 1000.0 - shiftHz, 48000.0);
+        const double rejDb = 20.0 * std::log10(std::max(1e-9, wantAmp) / std::max(1e-9, leakAmp));
+
+        const bool ok = bufferAllFinite(dzUp) && bufferAllFinite(fbHi) && bufferAllFinite(ssb)
+                     && dzDiff < 1.0e-5 && dc < 0.05 && rejDb > 35.0;
+        std::ostringstream oss;
+        oss << std::fixed << std::setprecision(2)
+            << "dzDiff=" << dzDiff << " fbDc=" << dc << " ssbRej=" << rejDb << "dB";
+        failures += reportResult("M24_BODE_V2", ok, oss.str());
+    }
+
+    // ------------------------------------------------------------------------
+    // M25: Z-Plane 2D Morph V2 (4 distinct maps + log interp + unity BP)
+    // ------------------------------------------------------------------------
+    {
+        std::array<juce::AudioBuffer<float>, 4> maps;
+        bool allFin = true;
+        for (int sl = 0; sl < 4; ++sl)
+        {
+            auto fp = std::make_unique<TptFilter>();
+            TptFilter& f = *fp;
+            f.setOsMode(0);
+            f.setModel(25);
+            f.setType(1); // BP (unity peak)
+            f.setSlope(sl);
+            f.setCutoff(1000.0f);
+            f.setResonance(4.0f);
+            f.prepare(48000.0, 128, 2);
+            maps[(size_t)sl].setSize(2, 4096);
+            maps[(size_t)sl].clear();
+            maps[(size_t)sl].setSample(0, 0, 0.7f);
+            maps[(size_t)sl].setSample(1, 0, 0.7f);
+            processInBlocks(f, maps[(size_t)sl], 128);
+            if (!bufferAllFinite(maps[(size_t)sl])) allFin = false;
+        }
+        double minDiff = 1e9;
+        for (int a = 0; a < 4; ++a)
+            for (int b = a + 1; b < 4; ++b)
+            {
+                double mx = 0.0;
+                for (int i = 0; i < 4096; ++i)
+                    mx = std::max(mx, static_cast<double>(std::abs(maps[(size_t)a].getSample(0, i) - maps[(size_t)b].getSample(0, i))));
+                minDiff = std::min(minDiff, mx);
+            }
+        failures += reportResult("M25_ZPLANE_4MAPS_V2", allFin && minDiff > 0.01,
+                                 "minMapDiff=" + std::to_string(minDiff));
+    }
+
+    // ------------------------------------------------------------------------
+    // M26: Phased Array V2 (ZDF-NR 16-stage + normalized mix + Wide stereo)
+    // ------------------------------------------------------------------------
+    {
+        auto runM26 = [](int type, int slope, float res)
+        {
+            auto fp = std::make_unique<TptFilter>();
+            TptFilter& f = *fp;
+            f.setOsMode(0);
+            f.setModel(26);
+            f.setType(type);
+            f.setSlope(slope);
+            f.setCutoff(1000.0f);
+            f.setResonance(res);
+            f.prepare(48000.0, 128, 2);
+            juce::AudioBuffer<float> buf(2, 4096);
+            for (int i = 0; i < 4096; ++i)
+            {
+                const float s = static_cast<float>(0.3 * std::sin(2.0 * kPi * 600.0 * i / 48000.0));
+                buf.setSample(0, i, s);
+                buf.setSample(1, i, s);
+            }
+            processInBlocks(f, buf, 128);
+            return buf;
+        };
+        auto blend16 = runM26(0, 3, 9.0f);
+        auto wide16  = runM26(1, 3, 9.0f);
+        auto wet16   = runM26(2, 3, 9.0f);
+        auto ww16    = runM26(3, 3, 9.0f);
+        double wideLrDiff = 0.0;
+        for (int i = 512; i < 4096; ++i)
+            wideLrDiff = std::max(wideLrDiff, static_cast<double>(std::abs(wide16.getSample(0, i) - wide16.getSample(1, i))));
+        const bool ok = bufferAllFinite(blend16) && bufferAllFinite(wide16)
+                     && bufferAllFinite(wet16) && bufferAllFinite(ww16)
+                     && calcPeak(blend16) < 4.0 && wideLrDiff > 0.01;
+        failures += reportResult("M26_PHASED_ARRAY_ZDF_V2", ok,
+                                 "wideLrDiff=" + std::to_string(wideLrDiff)
+                                 + " blend16Pk=" + std::to_string(calcPeak(blend16)));
+    }
+
+    // ------------------------------------------------------------------------
+    // M27: Nyquist Anti-alias V2 (Butterworth brickwall + Clean/Warm/Bright)
+    // ------------------------------------------------------------------------
+    {
+        auto runM27 = [](int type, int slope, float fc, float res, double freq)
+        {
+            auto fp = std::make_unique<TptFilter>();
+            TptFilter& f = *fp;
+            f.setOsMode(0);
+            f.setModel(27);
+            f.setType(type);
+            f.setSlope(slope);
+            f.setCutoff(fc);
+            f.setResonance(res);
+            f.prepare(48000.0, 128, 2);
+            juce::AudioBuffer<float> buf(2, 4096);
+            for (int i = 0; i < 4096; ++i)
+            {
+                const float s = static_cast<float>(0.35 * std::sin(2.0 * kPi * freq * i / 48000.0));
+                buf.setSample(0, i, s);
+                buf.setSample(1, i, s);
+            }
+            processInBlocks(f, buf, 128);
+            return buf;
+        };
+
+        auto clnFc = runM27(0, 3, 1000.0f, 0.1f, 1000.0);
+        auto clnSb = runM27(0, 3, 1000.0f, 0.1f, 2000.0);
+        auto clnHi = runM27(0, 3, 1000.0f, 10.0f, 990.0);
+        auto wrmHi = runM27(1, 3, 1000.0f, 0.1f, 500.0);
+        auto clnMd = runM27(0, 3, 1000.0f, 0.1f, 500.0);
+        auto brtHi = runM27(2, 3, 1000.0f, 10.0f, 990.0);
+        auto cln12 = runM27(0, 3, 16000.0f, 0.1f, 12000.0);
+
+        const double fcDb  = 20.0 * std::log10(std::max(1e-9, dftAmp(clnFc.getReadPointer(0), 1024, 2560, 1000.0, 48000.0)) / 0.35);
+        const double sbDb  = 20.0 * std::log10(std::max(1e-9, dftAmp(clnSb.getReadPointer(0), 1024, 2560, 2000.0, 48000.0)) / 0.35);
+        const double c12Db = 20.0 * std::log10(std::max(1e-9, dftAmp(cln12.getReadPointer(0), 1024, 2560, 12000.0, 48000.0)) / 0.35);
+        const double cPkDb = 20.0 * std::log10(std::max(1e-9, calcPeak(clnHi)) / 0.35);
+        const double bPkDb = 20.0 * std::log10(std::max(1e-9, calcPeak(brtHi)) / 0.35);
+        double warmDiff = 0.0;
+        for (int i = 1024; i < 4096; ++i)
+            warmDiff = std::max(warmDiff, static_cast<double>(std::abs(wrmHi.getSample(0, i) - clnMd.getSample(0, i))));
+
+        const bool ok = bufferAllFinite(clnFc) && bufferAllFinite(clnSb) && bufferAllFinite(clnHi)
+                     && bufferAllFinite(wrmHi) && bufferAllFinite(brtHi) && bufferAllFinite(cln12)
+                     && std::abs(fcDb - (-3.01)) < 0.8 && sbDb < -70.0
+                     && std::abs(c12Db) < 0.5 && cPkDb < 13.0 && bPkDb > cPkDb && warmDiff > 0.005;
+        std::ostringstream oss;
+        oss << std::fixed << std::setprecision(2)
+            << "fc=" << fcDb << "dB sb2k=" << sbDb << "dB c12k=" << c12Db
+            << "dB pk(C/B)=" << cPkDb << "/" << bPkDb << "dB warmDiff=" << warmDiff;
+        failures += reportResult("M27_NYQUIST_AA_V2", ok, oss.str());
+    }
+
+    // ------------------------------------------------------------------------
+    // MOD: LFO4/LFO5 unified 19-wave engine, bpm guard, 1/32T sync, Step mode
+    // ------------------------------------------------------------------------
+    {
+        auto procPtr = std::make_unique<QuadMorphFilterAudioProcessor>();
+        auto& proc = *procPtr;
+        auto& apvts = proc.apvts;
+
+        // Verify LFO5 waves 0..18 (excluding disabled Recording=6) are finite & non-stuck
+        bool lfo5Ok = true;
+        Lfo5Engine e5;
+        e5.cacheParams(apvts);
+        auto setParam = [&](const char* id, float val)
+        {
+            if (auto* p = apvts.getParameter(id))
+                p->setValueNotifyingHost(p->convertTo0to1(val));
+        };
+        setParam("lfo5en", 1.0f);
+        setParam("lfo5sync", 0.0f);
+        setParam("lfo5rateFree", 4.0f);
+        setParam("lfo5min", 0.0f);
+        setParam("lfo5max", 100.0f);
+        setParam("lfo5step", 0.0f);
+
+        for (int w = 0; w < 19; ++w)
+        {
+            if (w == 6) continue;
+            setParam("lfo5wave", static_cast<float>(w));
+            e5.prepare(48000.0);
+            float mn = 2.0f, mx = -1.0f;
+            for (int k = 0; k < 200; ++k)
+            {
+                e5.process(0.01f, 0.0f); // bpm=0 safety check
+                const float o = e5.getOutput();
+                if (!std::isfinite(o) || o < -1.0e-5f || o > 1.00001f) lfo5Ok = false;
+                mn = std::min(mn, o);
+                mx = std::max(mx, o);
+            }
+            if ((mx - mn) < 0.05f) lfo5Ok = false; // no flat 0.5f stall on waves 7..18!
+        }
+
+        // LFO5 Step mode preserves non-binary quantization on Saw wave
+        setParam("lfo5wave", 1.0f);
+        setParam("lfo5step", 1.0f);
+        e5.prepare(48000.0);
+        bool sawMid = false;
+        for (int k = 0; k < 100; ++k)
+        {
+            e5.process(0.01f, 120.0f);
+            const float o = e5.getOutput();
+            if (o > 0.1f && o < 0.9f) sawMid = true;
+        }
+        lfo5Ok = lfo5Ok && sawMid;
+
+        failures += reportResult("MOD_LFO4_LFO5_V2", lfo5Ok,
+                                 lfo5Ok ? "18 waves active + bpm=0 safe + Step non-binary" : "failure");
+    }
+
+    // ------------------------------------------------------------------------
     // V1: Full 28-model Visualizer audit + 0 dB C1 continuity
     // ------------------------------------------------------------------------
     {
@@ -2130,11 +2370,12 @@ int main(int argc, char* argv[])
         const float m0pbDiffDb = std::abs(20.0f * std::log10(
             FilterVisualizer::magnitudeFor(100.0f, s0lpH) / FilterVisualizer::magnitudeFor(100.0f, s0lpL)));
 
-        // Model 24 Up vs Down opposite shift around 1000 Hz
+        // Model 24 Up vs Down opposite shift around 1000 Hz (log center = sqrt(20*20000) = 632.46 Hz)
+        // At fc=5000 Hz: shiftHz = ((log10(5000) - 2.80103) / 1.5) * 1000 = +598.63 Hz
         FilterVisualizer::Snapshot s24up{ true, 24, 0, 0, 5000.0f, 0.5f, 1.0f, 48000.0f };
         FilterVisualizer::Snapshot s24dn{ true, 24, 0, 1, 5000.0f, 0.5f, 1.0f, 48000.0f };
-        const float m24HiUp = FilterVisualizer::magnitudeFor(1466.0f, s24up);
-        const float m24LoDn = FilterVisualizer::magnitudeFor(534.0f,  s24dn);
+        const float m24HiUp = FilterVisualizer::magnitudeFor(1598.6f, s24up);
+        const float m24LoDn = FilterVisualizer::magnitudeFor(401.4f,  s24dn);
         const bool m24Ok = (m24HiUp > 2.0f && m24LoDn > 2.0f);
 
         // Model 5 VTL types distinct

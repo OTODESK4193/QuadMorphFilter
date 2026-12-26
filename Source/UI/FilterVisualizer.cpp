@@ -614,43 +614,48 @@ float FilterVisualizer::magnitudeFor(float freq, const Snapshot& sn)
     }
     else if (modelIdx == 24)
     {
-        // Bode Freq Shifter（静的表示なので 1kHz のシフト後位置を示す）
+        // Bode Freq Shifter V1.6.0: smooth Gaussian peak + 0 Hz deadzone snap
         const float logMin_bode = std::log10(20.0f);
         const float logMax_bode = std::log10(20000.0f);
         const float logCenter_bode = (logMin_bode + logMax_bode) * 0.5f;
         const float logFc_bode = std::log10(juce::jlimit(20.0f, 20000.0f, fc));
-        const float norm_bode = (logFc_bode < logCenter_bode)
+        float norm_bode = (logFc_bode < logCenter_bode)
             ? (logFc_bode - logCenter_bode) / (logCenter_bode - logMin_bode)
             : (logFc_bode - logCenter_bode) / (logMax_bode - logCenter_bode);
+        if (std::abs(norm_bode) < 0.005f)
+            norm_bode = 0.0f;
         const float shiftHz = norm_bode * 1000.0f;
         const float signedShift = (t == 1) ? -shiftHz : shiftHz;
         const float shiftedPos = juce::jlimit(20.0f, 20000.0f, 1000.0f + signedShift);
-        mag = (std::abs(freq - shiftedPos) < 80.0f) ? 6.0f : 1.0f;
+        const float d = freq - shiftedPos;
+        mag = 1.0f + 5.0f * std::exp(-(d * d) / (2.0f * 60.0f * 60.0f));
     }
     else if (modelIdx == 25)
     {
-        // Z-Plane 2D Morph
+        // Z-Plane 2D Morph V1.6.0: shared ZPlaneMaps + log-domain bilinear interp
         const float x_zp = juce::jlimit(0.0f, 1.0f,
-            juce::jmap(std::log10(fc), std::log10(20.0f), std::log10(20000.0f), 0.0f, 1.0f));
+            juce::jmap(std::log10(std::max(20.0f, fc)), std::log10(20.0f), std::log10(20000.0f), 0.0f, 1.0f));
         const float y_zp = juce::jlimit(0.0f, 1.0f, juce::jmap(res, 0.1f, 10.0f, 0.0f, 1.0f));
+        const int mapIdx = juce::jlimit(0, 3, slopeIdx);
 
-        static constexpr float fA[7] = { 730, 1090, 2440, 4000, 6000,  8000, 10000 };
-        static constexpr float qA[7] = { 4, 4, 3, 1, 1, 1, 1 };
-        static constexpr float fB[7] = { 200,  500, 1200, 2800, 5000,  8500, 12000 };
-        static constexpr float qB[7] = { .5f,.5f,.5f,.5f,.5f,.5f,.5f };
-        static constexpr float fC[7] = { 300,  870, 2240, 4000, 6000,  8000, 10000 };
-        static constexpr float qC[7] = { 5, 4, 2, 1, 1, 1, 1 };
-        static constexpr float fD[7] = { 80,  120,  200, 4000, 8000, 12000, 16000 };
-        static constexpr float qD[7] = { 3, 2, 1, 1, 2, 3, 4 };
+        const float wA = (1.0f - x_zp) * (1.0f - y_zp);
+        const float wB = x_zp * (1.0f - y_zp);
+        const float wC = (1.0f - x_zp) * y_zp;
+        const float wD = x_zp * y_zp;
 
         float mag_accum = (t == 0 || t == 2) ? 1.0f : 0.0f;
         for (int k = 0; k < 7; ++k)
         {
-            const float sfc = fA[k] * (1 - x_zp) * (1 - y_zp) + fB[k] * x_zp * (1 - y_zp)
-                + fC[k] * (1 - x_zp) * y_zp + fD[k] * x_zp * y_zp;
-            const float sq = std::max(0.5f,
-                qA[k] * (1 - x_zp) * (1 - y_zp) + qB[k] * x_zp * (1 - y_zp)
-                + qC[k] * (1 - x_zp) * y_zp + qD[k] * x_zp * y_zp);
+            const float logFc = wA * std::log(TptFilterState::ZPlaneMaps::fA[mapIdx][k])
+                              + wB * std::log(TptFilterState::ZPlaneMaps::fB[mapIdx][k])
+                              + wC * std::log(TptFilterState::ZPlaneMaps::fC[mapIdx][k])
+                              + wD * std::log(TptFilterState::ZPlaneMaps::fD[mapIdx][k]);
+            const float logQ  = wA * std::log(TptFilterState::ZPlaneMaps::qA[mapIdx][k])
+                              + wB * std::log(TptFilterState::ZPlaneMaps::qB[mapIdx][k])
+                              + wC * std::log(TptFilterState::ZPlaneMaps::qC[mapIdx][k])
+                              + wD * std::log(TptFilterState::ZPlaneMaps::qD[mapIdx][k]);
+            const float sfc = std::exp(logFc);
+            const float sq = std::max(0.5f, std::exp(logQ));
             const float sw = freq / juce::jlimit(20.0f, 20000.0f, sfc);
             const float sw2 = sw * sw;
             const float d = 1.0f / sq;
@@ -666,20 +671,51 @@ float FilterVisualizer::magnitudeFor(float freq, const Snapshot& sn)
     }
     else if (modelIdx == 26)
     {
+        // Phased Array V1.6.0: Type 0=Blend, 1=Wide, 2=Wet, 3=WideWet
         const int stages_pa = (slopeIdx == 0) ? 2 : (slopeIdx == 1) ? 4 : (slopeIdx == 2) ? 8 : 16;
         const float phi_pa = -2.0f * std::atan(w_norm);
         const float totalPhase = (float)stages_pa * phi_pa;
         const float depth = juce::jmap(juce::jlimit(0.1f, 10.0f, res), 0.1f, 10.0f, 0.0f, 0.55f);
-        if (t == 0) mag = (1.0f + depth) * std::abs(std::cos(totalPhase * 0.5f));
+        const bool isWet = (t == 2 || t == 3);
+        if (!isWet) mag = (1.0f + depth) * std::abs(std::cos(totalPhase * 0.5f));
         else        mag = 2.0f * std::abs(std::sin(totalPhase * 0.5f)) * (1.0f + depth);
     }
     else if (modelIdx == 27)
     {
-        const float aa_Q = juce::jmap(juce::jlimit(0.1f, 10.0f, res), 0.1f, 10.0f, 0.5f, 3.0f);
-        const float aa_d = 1.0f / aa_Q;
+        // Nyquist AA V1.6.1: bilinear-warped Butterworth brickwall (Clean/Warm/Bright)
+        const float sr = (sn.sampleRate > 1000.0f) ? sn.sampleRate : 48000.0f;
+        const float safeFc = juce::jlimit(20.0f, sr * 0.45f, fc);
+        const float gFc = std::tan(juce::MathConstants<float>::pi * safeFc / sr);
+        const float wAa = std::tan(juce::MathConstants<float>::pi * std::min(freq, sr * 0.495f) / sr)
+            / std::max(1.0e-6f, gFc);
+        const float wAa2 = wAa * wAa;
         const int aa_stages = (slopeIdx == 0) ? 2 : (slopeIdx == 1) ? 4 : (slopeIdx == 2) ? 6 : 8;
-        const float den = std::sqrt(std::pow(1.0f - w2, 2.0f) + std::pow(w_norm * aa_d, 2.0f));
-        mag = std::pow(1.0f / den, (float)aa_stages);
+        const int order = aa_stages * 2;
+        const float resNorm = juce::jlimit(0.0f, 1.0f, (res - 0.1f) * (1.0f / 9.9f));
+        const float qRes = std::pow(resNorm, 1.4f);
+
+        float prod = 1.0f;
+        for (int k = 0; k < aa_stages; ++k)
+        {
+            const int pIdx = (aa_stages - 1) - k;
+            const float theta = juce::MathConstants<float>::pi
+                * (2.0f * static_cast<float>(pIdx) + 1.0f) / (2.0f * static_cast<float>(order));
+            float q = 1.0f / (2.0f * std::sin(theta));
+            if (k == aa_stages - 1)
+            {
+                if (t == 0)      q *= (1.0f + 3.2f * qRes);
+                else if (t == 1) q *= (1.0f + 2.2f * qRes);
+                else             q *= (1.18f + 3.8f * qRes);
+                q = std::min(24.0f, q);
+            }
+            else if (t == 2 && k == aa_stages - 2)
+            {
+                q = std::min(18.0f, q * (1.08f + 1.0f * qRes));
+            }
+            const float d = 1.0f / q;
+            prod *= 1.0f / std::sqrt(std::pow(1.0f - wAa2, 2.0f) + std::pow(wAa * d, 2.0f));
+        }
+        mag = prod;
     }
 
     // 全モデル共通の上限クランプ（+80dB 相当）
@@ -900,10 +936,10 @@ void FilterVisualizer::paint(juce::Graphics& g)
             // カーブの「面」がはっきり浮かび上がる。
             const auto col = QMColors::filterColour(soloIdx);
 
-            juce::ColourGradient grad(col.withAlpha(0.62f), plot.getX(), plot.getY(),
+            juce::ColourGradient grad(col.withAlpha(QMColors::isLight ? 0.36f : 0.62f), plot.getX(), plot.getY(),
                                       col.withAlpha(0.0f), plot.getX(), plot.getBottom(), false);
-            grad.addColour(0.28, col.withAlpha(0.34f));
-            grad.addColour(0.62, col.withAlpha(0.14f));
+            grad.addColour(0.28, col.withAlpha(QMColors::isLight ? 0.20f : 0.34f));
+            grad.addColour(0.62, col.withAlpha(QMColors::isLight ? 0.08f : 0.14f));
 
             g.setGradientFill(grad);
             g.fillPath(fillPath);
@@ -917,7 +953,7 @@ void FilterVisualizer::paint(juce::Graphics& g)
         {
             const auto blend = blendedMorphColour();
 
-            juce::ColourGradient grad(blend.withAlpha(0.30f), plot.getX(), plot.getY(),
+            juce::ColourGradient grad(blend.withAlpha(QMColors::isLight ? 0.22f : 0.30f), plot.getX(), plot.getY(),
                                       blend.withAlpha(0.0f), plot.getX(), plot.getBottom(), false);
             grad.addColour(0.6, blend.withAlpha(0.07f));
 
@@ -971,7 +1007,8 @@ void FilterVisualizer::paint(juce::Graphics& g)
     // Solo 中は主線もそのフィルターの色にする。白のままだと
     // せっかく色で塗った面の上を白線が横切って印象が濁るため。
     const juce::Colour sumLine = (soloIdx >= 0)
-        ? QMColors::filterColour(soloIdx).brighter(0.35f)
+        ? (QMColors::isLight ? QMColors::filterColour(soloIdx).darker(0.25f)
+                             : QMColors::filterColour(soloIdx).brighter(0.35f))
         : QMColors::text;
 
     g.setColour(QMColors::well.withAlpha(0.85f));

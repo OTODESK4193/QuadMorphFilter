@@ -181,8 +181,8 @@ QuadMorphFilterAudioProcessor::createParameterLayout()
     layout.add(std::make_unique<juce::AudioParameterChoice>(
         juce::ParameterID{ "colorTheme", 1 }, "GUI Theme",
         juce::StringArray{ "Midnight", "Sakura", "Ocean", "Forest", "Sunset",
-                           "Mono", "Neon", "Vaporwave", "Amber", "Arctic" },
-        6,   // 既定は Neon
+                           "Mono", "Neon", "Vaporwave", "Amber", "Arctic", "Ableton Light" },
+        10,  // Default: Ableton Light
         juce::AudioParameterChoiceAttributes().withAutomatable(false)));
 
     return layout;
@@ -602,8 +602,8 @@ void QuadMorphFilterAudioProcessor::processBlock(juce::AudioBuffer<float>& buffe
         const float attackTime = std::max(0.001f, attackTimeMs * 0.001f);   // 秒換算
         const float releaseTime = std::max(0.001f, releaseTimeMs * 0.001f); // 秒換算
 
-        const float attackCoeff = std::exp(-numSamples / (attackTime * expectedSampleRate));
-        const float releaseCoeff = std::exp(-numSamples / (releaseTime * expectedSampleRate));
+        const float attackCoeff = std::exp(static_cast<float>(-numSamples) / (attackTime * static_cast<float>(expectedSampleRate)));
+        const float releaseCoeff = std::exp(static_cast<float>(-numSamples) / (releaseTime * static_cast<float>(expectedSampleRate)));
 
         if (maxInputLevel > envFollowEnvelopeValue)
             envFollowEnvelopeValue = attackCoeff * envFollowEnvelopeValue + (1.0f - attackCoeff) * maxInputLevel;
@@ -723,7 +723,7 @@ void QuadMorphFilterAudioProcessor::processBlock(juce::AudioBuffer<float>& buffe
     //   Clean SVF を将来モデルとして復活させる場合は FilterA_SVF_SIMD を再統合すること。
 
     auto procTptIfNeeded = [&](juce::AudioBuffer<float>& dst,
-        TptFilter& tpt, int model, bool enabled)
+        TptFilter& tpt, bool enabled)
         {
             if (!enabled) { dst.clear(); return; }
             for (int ch = 0; ch < numChannels; ++ch)
@@ -731,10 +731,10 @@ void QuadMorphFilterAudioProcessor::processBlock(juce::AudioBuffer<float>& buffe
             tpt.process(dst);
         };
 
-    procTptIfNeeded(filterBuffers[0], filterA, modelA, enA);
-    procTptIfNeeded(filterBuffers[1], filterB, modelB, enB);
-    procTptIfNeeded(filterBuffers[2], filterC, modelC, enC);
-    procTptIfNeeded(filterBuffers[3], filterD, modelD, enD);
+    procTptIfNeeded(filterBuffers[0], filterA, enA);
+    procTptIfNeeded(filterBuffers[1], filterB, enB);
+    procTptIfNeeded(filterBuffers[2], filterC, enC);
+    procTptIfNeeded(filterBuffers[3], filterD, enD);
 
     buffer.clear();
 

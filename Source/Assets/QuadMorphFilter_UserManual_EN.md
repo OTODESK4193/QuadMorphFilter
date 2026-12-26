@@ -1,7 +1,7 @@
 # Quad Morph Filter — User Manual English Edition
 
-**Version: v1.0.0**  
-**Last Updated: June 6, 2026**  
+**Version: v2.0.0**  
+**Last Updated: December 26, 2026**  
 **Developer: OTODESK**
 
 ---
@@ -37,7 +37,7 @@ Blend up to **4 different filters simultaneously** with equal-power blending alg
 - **28 Premium Filter Models** — Ladder, SVF, Analog Emulation, Digital Precision, Spectral, and Experimental architectures
 - **Real-Time XY Morphing Engine** — Equal-power blending of up to 4 filters with zero artifacts
 - **19 LFO Waveforms** — From classic sine to chaotic attractors
-- **Real-Time Frequency Response Visualizer** — 1024-point FFT display showing live filter changes
+- **Real-Time Frequency Response Visualizer** — C¹ `log1p` dB axis sharing DSP tables (`FormantTable`, `BesselTable`, `ZPlaneMaps`)
 - **XY Pattern Recording** — Draw custom LFO patterns by hand on the morph pad
 - **Ableton Live Optimized** — Strict real-time safety, zero heap allocation on audio thread
 
@@ -141,8 +141,13 @@ switches between three tabs.
 | **Click** | Star in the preset list | Add or remove from Favorites |
 | **Right Click** | User preset | Delete menu |
 
-> **Changed in V1.1.0:** the *E-Button* background randomizer has been removed.
-> Colours are now chosen from the ten themes on the CONFIG tab.
+> **V2.0.0 Highlights:**
+> - **All 28 filter models re-audited and upgraded** (continuous ZDF-NR, 2nd-order ADAA, 8-line Givens FDN, exact Bessel-Thomson poles, distributed Elliptic zeros, Niemitalo 2nd-order Hilbert, 4-map Z-Plane, Butterworth brickwall, etc.)
+> - **Hybrid Master Limiter / Clipper** (ADAA1 clipper + 4× True-Peak + 0/2 ms Lookahead + Auto Release + GR meter) on the CONFIG tab
+> - **MOD Tab overhaul** (unified 19 waveforms across LFO 1–5, `1/32T` sync readout fix, ENV Follow `Attack / Release` sliders exposed)
+> - **Ableton Light default theme** (11 themes total, WCAG-audited across browser, popups, sliders, and visualizer)
+> - **224 factory presets** (200 classic + 24 new `V2 Showcase` presets)
+> - **JUCE 9.0.4**, zero project `/W4` warnings, Tracktion `pluginval` Strictness Level 5 & 10 **SUCCESS**
 
 ---
 
@@ -187,7 +192,7 @@ High-precision State Variable designs. Multiple types per model. Maximum flexibi
 
 Real circuit simulation. Complex, organic character.
 
-- **Model 10: FDN Reverb** — 4-delay feedback network. Reverb capability
+- **Model 10: FDN Reverb** — 8-line cubic-Lagrange FDN with normalized 8×8 FWHT and time-varying Givens unitary rotation (Room/Hall/Cave/Plate)
 - **Model 21: Vactrol LPG** — LED-driven optical gate. Vintage warmth
 - **Model 22: Modal Resonator** — 8 formant bands. Speech-like textures
 - **Model 27: Nyquist Anti-alias** — High-frequency limiter. Aliasing suppression
@@ -206,7 +211,7 @@ Mathematically perfect IIR designs. Electronic aesthetic.
 Frequency-domain processing. Advanced sound design.
 
 - **Model 11: Kilo All-Pass** — 16-stage all-pass. Dense phase manipulation
-- **Model 24: Bode Frequency Shifter** — Hilbert transform. ±5 kHz frequency shift
+- **Model 24: Bode Frequency Shifter** — Niemitalo 2nd-order Hilbert pair (`>40 dB` SSB rejection), `0 Hz` deadzone snap, 3.5 Hz FB DC blocker (±1 kHz)
 - **Model 25: Z-Plane 2D Morph** — 7-biquad pole placement. Z-plane morphing
 - **Model 26: Phased Array** — Parallel all-pass. Stereo decoration
 
@@ -470,7 +475,7 @@ Three columns: category, subcategory and the preset list.
 | Category | Contents |
 |---|---|
 | **All** | Factory and user presets together |
-| **Factory** | The 200 built-in presets only |
+| **Factory** | The 224 built-in presets only |
 | **User** | Only the ones you saved |
 | **Favorites** | Only the ones you starred |
 
@@ -478,9 +483,9 @@ A **single click on the name loads it** — no double-click needed. Clicking the
 
 Favorites live in `Documents/OTODESK/QuadMorphFilter/Presets/_favorites.txt` and are shared across plugin instances. The file is re-read and merged on every write, so two open windows never overwrite each other's list.
 
-### The 200 factory presets
+### The 224 factory presets
 
-Ten categories of twenty.
+Eleven categories: ten categories of twenty plus **24 `V2 Showcase` presets**.
 
 | Category | What it covers |
 |---|---|
@@ -494,6 +499,7 @@ Ten categories of twenty.
 | Motion & Morph | Spread and 2-D waveforms rotating the four filters |
 | FX & Special | Phaser, Bode shifter, wavefolder, phased array |
 | Bass & Sub | Low register with restrained resonance |
+| **V2 Showcase** | **24 dramatic presets showcasing V2.0.0 DSP, unified 19-wave LFO 1–5, and ENV Attack/Release** |
 
 The **◀ ▶** buttons in the header step through them one at a time and wrap at either end. The current preset name sits between the two arrows.
 
@@ -868,15 +874,11 @@ Input
   ├─ Filter A/B/C/D Parameter Dispatch
   ├─ Weight Mix Calculation (enabledCount check)
   ├─ Per-Sample Coefficient Update
-  ├─ Parallel Filter Processing
-  │  ├─ FilterA_SVF_SIMD (AVX2)
-  │  ├─ TptFilter B
-  │  ├─ TptFilter C
-  │  └─ TptFilter D
-  ├─ 4-Filter Weighted Sum
-  ├─ Dry/Wet Smooth Crossfade (τ=50ms)
+  ├─ Parallel Filter Processing (TptFilter ×4, Aligned OS)
+  ├─ 4-Filter Weighted Sum + Dry Delay Alignment
+  ├─ Dry/Wet Equal-Power Crossfade
   ├─ Master Gain
-  ├─ RMS-Tracking Limiter
+  ├─ Hybrid MasterLimiter (ADAA1 Clipper -> 4x ISP Lookahead Limiter)
   └─ Output
 ```
 
@@ -908,7 +910,7 @@ Input
 
 ## License
 
-Quad Morph Filter is distributed under the **GPLv3 License**.
+Quad Morph Filter is distributed under the **AGPLv3 License** (built on JUCE 9.0.4).
 
 See README.md and LICENSE file for details.
 

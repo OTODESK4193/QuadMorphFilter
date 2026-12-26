@@ -75,10 +75,10 @@ private:
     struct EnvGroup
     {
         juce::TextButton enableButton, invertButton;
-        juce::Slider     depthSlider;
+        juce::Slider     depthSlider, attackSlider, releaseSlider;
 
         std::unique_ptr<ButtonAtt> eAtt, invAtt;
-        std::unique_ptr<SliderAtt> depthAtt;
+        std::unique_ptr<SliderAtt> depthAtt, attackAtt, releaseAtt;
     };
 
     // ---- 生成ヘルパー ----

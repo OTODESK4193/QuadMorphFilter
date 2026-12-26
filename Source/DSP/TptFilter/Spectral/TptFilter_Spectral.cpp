@@ -104,50 +104,65 @@ namespace TptFilter_Spectral
                 if (!st.kiloHasPrevG)
                 {
                     st.kilo_g[k] = tgtG;
-                    st.kilo_h[k] = 1.0f / (1.0f + 2.0f * st.kilo_R[k] * tgtG + tgtG * tgtG);
                 }
             }
             st.kiloHasPrevG = true;
         }
-        // ----- Model 25: Z-Plane 2D Morph -----
+        // ----- Model 24: Bode Shifter (V1.6.0: precomputed shiftHz + 0 Hz snap) -----
+        else if (st.filterModel == 24)
+        {
+            const float logMin    = std::log10(20.0f);
+            const float logMax    = std::log10(20000.0f);
+            const float logCenter = (logMin + logMax) * 0.5f;
+            const float logCutoff = std::log10(juce::jlimit(20.0f, 20000.0f, fc));
+            float normalized = (logCutoff < logCenter)
+                ? (logCutoff - logCenter) / (logCenter - logMin)
+                : (logCutoff - logCenter) / (logMax - logCenter);
+            if (std::abs(normalized) < 0.005f)
+                normalized = 0.0f; // clean 0 Hz deadzone snap near center
+            st.bodeShiftHz = normalized * 1000.0f;
+            st.bodePhaseInc = juce::MathConstants<float>::twoPi
+                * st.bodeShiftHz / static_cast<float>(st.sampleRate);
+        }
+        // ----- Model 25: Z-Plane 2D Morph (V1.6.0: 4 maps + log-domain interp) -----
         else if (st.filterModel == 25)
         {
-            float maxSafeFreq = (float)st.sampleRate * 0.45f;
-            float xv = juce::jmap(std::log10(fc),
-                std::log10(20.0f), std::log10(20000.0f), 0.0f, 1.0f);
-            float yv = juce::jmap(res, 0.1f, 10.0f, 0.0f, 1.0f);
-            xv = std::clamp(xv, 0.0f, 1.0f);
-            yv = std::clamp(yv, 0.0f, 1.0f);
+            const float sr = static_cast<float>(st.sampleRate);
+            const float maxSafeFreq = sr * 0.45f;
+            const float xv = std::clamp(juce::jmap(std::log10(std::max(20.0f, fc)),
+                std::log10(20.0f), std::log10(20000.0f), 0.0f, 1.0f), 0.0f, 1.0f);
+            const float yv = std::clamp(juce::jmap(res, 0.1f, 10.0f, 0.0f, 1.0f), 0.0f, 1.0f);
+            const int mapIdx = juce::jlimit(0, 3, st.slopeIdx);
 
-            const float fA[7] = { 730,1090,2440,4000,6000, 8000,10000 };
-            const float qA[7] = { 4,4,3,1,1,1,1 };
-            const float fB[7] = { 200, 500,1200,2800,5000, 8500,12000 };
-            const float qB[7] = { .5f,.5f,.5f,.5f,.5f,.5f,.5f };
-            const float fC[7] = { 300, 870,2240,4000,6000, 8000,10000 };
-            const float qC[7] = { 5,4,2,1,1,1,1 };
-            const float fD[7] = { 80, 120, 200,4000,8000,12000,16000 };
-            const float qD[7] = { 3,2,1,1,2,3,4 };
-
-            static_assert(std::tuple_size_v<decltype(st.zplaneCoeffs)> >= 7,
-                          "zplaneCoeffs must hold at least 7 sections");
+            const float wA = (1.0f - xv) * (1.0f - yv);
+            const float wB = xv * (1.0f - yv);
+            const float wC = (1.0f - xv) * yv;
+            const float wD = xv * yv;
 
             for (int k = 0; k < 7; ++k)
             {
-                float interpFc = fA[k] * (1 - xv) * (1 - yv) + fB[k] * xv * (1 - yv)
-                    + fC[k] * (1 - xv) * yv + fD[k] * xv * yv;
-                float interpQ = qA[k] * (1 - xv) * (1 - yv) + qB[k] * xv * (1 - yv)
-                    + qC[k] * (1 - xv) * yv + qD[k] * xv * yv;
+                const float logFc = wA * std::log(TptFilterState::ZPlaneMaps::fA[mapIdx][k])
+                                  + wB * std::log(TptFilterState::ZPlaneMaps::fB[mapIdx][k])
+                                  + wC * std::log(TptFilterState::ZPlaneMaps::fC[mapIdx][k])
+                                  + wD * std::log(TptFilterState::ZPlaneMaps::fD[mapIdx][k]);
+                const float logQ  = wA * std::log(TptFilterState::ZPlaneMaps::qA[mapIdx][k])
+                                  + wB * std::log(TptFilterState::ZPlaneMaps::qB[mapIdx][k])
+                                  + wC * std::log(TptFilterState::ZPlaneMaps::qC[mapIdx][k])
+                                  + wD * std::log(TptFilterState::ZPlaneMaps::qD[mapIdx][k]);
 
-                st.zp_fc[k] = std::clamp(interpFc, 20.0f, maxSafeFreq);
-                st.zp_q[k] = std::max(0.5f, interpQ);
+                st.zp_fc[k] = std::clamp(std::exp(logFc), 20.0f, maxSafeFreq);
+                st.zp_q[k]  = std::max(0.5f, std::exp(logQ));
 
-                float wd = juce::MathConstants<float>::pi * st.zp_fc[k] / (float)st.sampleRate;
-                st.zplaneCoeffs[k].g = std::tan(wd);
+                const float wd = juce::MathConstants<float>::pi * st.zp_fc[k] / sr;
+                const float tgtG = std::tan(wd);
+                st.zp_target_g[k] = tgtG;
                 st.zplaneCoeffs[k].R = 1.0f / (2.0f * st.zp_q[k]);
-                st.zplaneCoeffs[k].h = 1.0f / (1.0f + 2.0f * st.zplaneCoeffs[k].R
-                    * st.zplaneCoeffs[k].g
-                    + st.zplaneCoeffs[k].g * st.zplaneCoeffs[k].g);
+                if (!st.zpHasPrevG)
+                {
+                    st.zplaneCoeffs[k].g = tgtG;
+                }
             }
+            st.zpHasPrevG = true;
         }
     }
 
@@ -215,7 +230,6 @@ namespace TptFilter_Spectral
                 st.ap_s[stage][ch] = lp + v;
                 sig = 2.0f * lp - sig;
             }
-            st.ap_out_prev[ch] = sig;
             out = (out + sig) * 0.5f;
         }
         // ----- Model 11: Phase Shift / Disperser (per-sample g smoothing) -----
@@ -230,7 +244,6 @@ namespace TptFilter_Spectral
                 st.kilo_g[stage] = cur_g;
                 const float cur_R = st.kilo_R[stage];
                 const float cur_h = 1.0f / (1.0f + 2.0f * cur_R * cur_g + cur_g * cur_g);
-                st.kilo_h[stage] = cur_h;
 
                 const float hp = (out - (2.0f * cur_R + cur_g) * st.kilo_s1[stage][ch]
                     - st.kilo_s2[stage][ch]) * cur_h;
@@ -241,32 +254,17 @@ namespace TptFilter_Spectral
                 out = lp - 2.0f * cur_R * bp + hp;
             }
         }
-        // ----- Model 24: Bode Frequency Shifter -----
-        // アーキテクチャ: 4段 IIR APF ヒルベルト変換ペア + 正弦波乗算器 + フィードバックループ
-        //
-        // 真のフィードバック:
-        //   入力 = ドライ + FB × 前サンプル出力
-        //   → FB を増やすと出力が入力に戻り続け、シフトが累積
-        //   → Shepard Tone 的な金属質・無限ループ感 (Bode 周波数シフターの真骨頂)
-        //
-        // Shift マッピング（対数中心対称）:
-        //   Cutoff = sqrt(20 × 20000) ≈ 632Hz → 0Hz シフト (中立点)
-        //   Cutoff = 20Hz    → −1000Hz シフト
-        //   Cutoff = 20000Hz → +1000Hz シフト
-        //   ノブを中央に置いたとき「ほぼシフトなし」になる直感的なマッピング
-        //
-        // Type 0 (Up):   上側帯域 (A·cos − B·sin) = 入力スペクトル全体を +shiftHz 上方移動
-        // Type 1 (Down): 下側帯域 (A·cos + B·sin) = 入力スペクトル全体を −shiftHz 下方移動
+        // ----- Model 24: Bode Frequency Shifter (V1.6.0: precomputed shift + DC blocker) -----
         else if (m == 24)
         {
-            // ── フィードバック入力（tanh で安定化）──
-            const float fb  = juce::jmap(st.currentResVal, 0.1f, 10.0f, 0.0f, 0.95f);
-            const float fb_in = std::tanh(out + fb * st.bodeOutPrev[ch]);
+            const float fb = juce::jmap(st.currentResVal, 0.1f, 10.0f, 0.0f, 0.95f);
+            // 3.5 Hz DC blocker on feedback loop prevents low-end buildup at high Fdbk
+            const float fbPrev = st.bodeOutPrev[ch];
+            const float fbClean = fbPrev - st.bodeDcX1[ch] + st.ms20DcAlpha * st.bodeDcY1[ch];
+            st.bodeDcX1[ch] = fbPrev;
+            st.bodeDcY1[ch] = fbClean;
+            const float fb_in = std::tanh(out + fb * fbClean);
 
-            // ── ヒルベルト変換: Niemitalo 2次 IIR APF ペア + A系列 1サンプル遅延 ──
-            // H_i(z) = (a_i^2 - z^-2) / (1 - a_i^2 z^-2)
-            //   => y[n] = a_i^2 * (x[n] + y[n-2]) - x[n-2]
-            // 1サンプル遅延 z^-1 を A 系列へ挿入し、全帯域で ~90° 位相差を確保する。
             float sA = fb_in;
             float in_B = fb_in;
             for (int i = 0; i < 4; ++i)
@@ -290,21 +288,7 @@ namespace TptFilter_Spectral
             const float in_A = st.hilbertDelayA[ch];
             st.hilbertDelayA[ch] = sA;
 
-            // ── 対数中心対称 Shift マッピング ──
-            const float logMin    = std::log10(20.0f);
-            const float logMax    = std::log10(20000.0f);
-            const float logCenter = (logMin + logMax) * 0.5f;   // ≈ log10(632)
-            const float logCutoff = std::log10(
-                juce::jlimit(20.0f, 20000.0f, st.smoothedDigitalCutoff));
-            const float normalized = (logCutoff < logCenter)
-                ? (logCutoff - logCenter) / (logCenter - logMin)   // -1 to 0
-                : (logCutoff - logCenter) / (logMax - logCenter);  //  0 to +1
-            const float shiftHz = normalized * 1000.0f;
-
-            // ── 位相発振器 ──
-            const float phaseInc = juce::MathConstants<float>::twoPi
-                                   * shiftHz / (float)st.sampleRate;
-            st.bodePhase[ch] += phaseInc;
+            st.bodePhase[ch] += st.bodePhaseInc;
             if (st.bodePhase[ch] > juce::MathConstants<float>::twoPi)
                 st.bodePhase[ch] -= juce::MathConstants<float>::twoPi;
             if (st.bodePhase[ch] < 0.0f)
@@ -313,129 +297,109 @@ namespace TptFilter_Spectral
             const float oscCos = std::cos(st.bodePhase[ch]);
             const float oscSin = std::sin(st.bodePhase[ch]);
 
-            // ── 帯域選択 + フィードバック状態更新 ──
-            // H_A / H_B ≈ -j (A が 90° 遅れ) のため:
-            //   Up   (+shiftHz): A*cos + B*sin
-            //   Down (-shiftHz): A*cos - B*sin
-            const float shifted = (st.filterType == 0 || st.filterType == 2)
-                ? (in_A * oscCos + in_B * oscSin)   // Up: 上側帯域 (+shiftHz)
-                : (in_A * oscCos - in_B * oscSin);  // Down: 下側帯域 (-shiftHz)
+            const float shifted = (st.filterType == 0)
+                ? (in_A * oscCos + in_B * oscSin)   // Up: +shiftHz
+                : (in_A * oscCos - in_B * oscSin);  // Down: -shiftHz
 
-            st.bodeOutPrev[ch] = shifted;  // 次サンプルのフィードバック用に保存
-            out = shifted;                  // AGC がレベルを正規化
+            st.bodeOutPrev[ch] = shifted;
+            out = shifted;
         }
-        // ----- Model 25: 2D Morph (旧 Z-Plane) -----
-        // Cutoff (X軸) × Res (Y軸) の 2次元空間で 4コーナープリセット間を双線形補間し、
-        // 7段の SVF を駆動するモーフィングEQ。
-        //
-        // Type 別処理モード:
-        //   LP (Type 0): 7段 LP 直列カスケード → 多バンド LP 傾斜 EQ
-        //   BP (Type 1): 7段 BP 並列合計 / 7 → フォルマント共鳴バンク（リゾネーター）
-        //   HP (Type 2): 7段 HP 直列カスケード → 多バンド HP 傾斜 EQ
-        //   Notch (Type 3): 7段 Notch(LP+HP) 並列合計 / 7 → ハーモニックノッチバンク
-        //
-        // 並列合成モード (BP/Notch): 各段が元の信号を独立処理し出力を合計。
-        //   → 「7バンドグラフィックEQ」的な効果（各段が異なる fc で特定帯域を処理）
+        // ----- Model 25: Z-Plane 2D Morph (V1.6.0: smoothed g + unity-peak BP) -----
         else if (m == 25)
         {
-            if (st.filterType == 1)
+            const float smooth = st.kiloSmoothCoef;
+            if (st.filterType == 1 || st.filterType == 3)
             {
-                // BP 並列合成: 7バンドリゾネーター
                 const float original = out;
-                float sum_bp = 0.0f;
+                float sum = 0.0f;
                 for (int stage = 0; stage < 7; ++stage)
                 {
-                    if (stage >= (int)st.zplaneCoeffs.size()) break;
-                    const float cur_g = st.zplaneCoeffs[stage].g;
+                    float cur_g = st.zplaneCoeffs[stage].g;
+                    cur_g += smooth * (st.zp_target_g[stage] - cur_g);
+                    st.zplaneCoeffs[stage].g = cur_g;
                     const float cur_R = st.zplaneCoeffs[stage].R;
-                    const float cur_h = st.zplaneCoeffs[stage].h;
-                    float hp = (original - (2.0f * cur_R + cur_g) * st.zplane_s1[stage][ch]
+                    const float cur_h = 1.0f / (1.0f + 2.0f * cur_R * cur_g + cur_g * cur_g);
+
+                    const float hp = (original - (2.0f * cur_R + cur_g) * st.zplane_s1[stage][ch]
                         - st.zplane_s2[stage][ch]) * cur_h;
-                    float bp = cur_g * hp + st.zplane_s1[stage][ch];
-                    float lp = cur_g * bp + st.zplane_s2[stage][ch];
+                    const float bp = cur_g * hp + st.zplane_s1[stage][ch];
+                    const float lp = cur_g * bp + st.zplane_s2[stage][ch];
                     st.zplane_s1[stage][ch] = cur_g * hp + bp;
                     st.zplane_s2[stage][ch] = cur_g * bp + lp;
-                    sum_bp += bp;
+                    sum += (st.filterType == 1) ? (2.0f * cur_R * bp) : (lp + hp);
                 }
-                out = sum_bp / 7.0f;
-            }
-            else if (st.filterType == 3)
-            {
-                // Notch 並列合成: 7点ハーモニックノッチバンク
-                const float original = out;
-                float sum_notch = 0.0f;
-                for (int stage = 0; stage < 7; ++stage)
-                {
-                    if (stage >= (int)st.zplaneCoeffs.size()) break;
-                    const float cur_g = st.zplaneCoeffs[stage].g;
-                    const float cur_R = st.zplaneCoeffs[stage].R;
-                    const float cur_h = st.zplaneCoeffs[stage].h;
-                    float hp = (original - (2.0f * cur_R + cur_g) * st.zplane_s1[stage][ch]
-                        - st.zplane_s2[stage][ch]) * cur_h;
-                    float bp = cur_g * hp + st.zplane_s1[stage][ch];
-                    float lp = cur_g * bp + st.zplane_s2[stage][ch];
-                    st.zplane_s1[stage][ch] = cur_g * hp + bp;
-                    st.zplane_s2[stage][ch] = cur_g * bp + lp;
-                    sum_notch += (lp + hp);  // Notch = LP + HP
-                }
-                out = sum_notch / 7.0f;
+                out = sum * (1.0f / 7.0f);
             }
             else
             {
-                // LP (Type 0) / HP (Type 2): 直列カスケード
                 for (int stage = 0; stage < 7; ++stage)
                 {
-                    if (stage >= (int)st.zplaneCoeffs.size()) break;
-                    const float cur_g = st.zplaneCoeffs[stage].g;
+                    float cur_g = st.zplaneCoeffs[stage].g;
+                    cur_g += smooth * (st.zp_target_g[stage] - cur_g);
+                    st.zplaneCoeffs[stage].g = cur_g;
                     const float cur_R = st.zplaneCoeffs[stage].R;
-                    const float cur_h = st.zplaneCoeffs[stage].h;
-                    float hp = (out - (2.0f * cur_R + cur_g) * st.zplane_s1[stage][ch]
+                    const float cur_h = 1.0f / (1.0f + 2.0f * cur_R * cur_g + cur_g * cur_g);
+
+                    const float hp = (out - (2.0f * cur_R + cur_g) * st.zplane_s1[stage][ch]
                         - st.zplane_s2[stage][ch]) * cur_h;
-                    float bp = cur_g * hp + st.zplane_s1[stage][ch];
-                    float lp = cur_g * bp + st.zplane_s2[stage][ch];
+                    const float bp = cur_g * hp + st.zplane_s1[stage][ch];
+                    const float lp = cur_g * bp + st.zplane_s2[stage][ch];
                     st.zplane_s1[stage][ch] = cur_g * hp + bp;
                     st.zplane_s2[stage][ch] = cur_g * bp + lp;
-                    if (st.filterType == 0) out = lp;
-                    else                    out = hp;  // Type 2 = HP
+                    out = (st.filterType == 0) ? lp : hp;
                 }
             }
         }
-        // ----- Model 26: Phased Array -----
-        // アーキテクチャ: 1次 APF × N 段を交互フィードバック (偶数段=+fb, 奇数段=-fb) で駆動し、
-        //   各段の出力を後段優先の重み付きで加算する。
-        //   Depth(Res) が増えるほど干渉が強まり複雑なコム状着色が生まれる。
-        //
-        // Type 0 (Blend): ドライ + mixedPhase (自然なブレンド)
-        // Type 2 (Wet):   mixedPhase のみ (完全ウェット)
-        //
-        // 旧実装の出力 ×0.3f は常時 -10dB のオフセットをもたらし、
-        // 他モデルとのモーフィング時に音量段差が生じていた。削除して AGC に委ねる。
+        // ----- Model 26: Phased Array (V1.6.0: ZDF-NR + normalized mix + Wide stereo) -----
+        // Type 0=Blend, 1=Wide (Blend+stereo), 2=Wet, 3=WideWet (backward compatible!)
         else if (m == 26)
         {
-            // ループ外で fb 基準値を事前計算（16 段カスケード時の暴走を避けるため上限 0.55）。
-            const float fbBase = juce::jmap(st.currentResVal, 0.1f, 10.0f, 0.0f, 0.55f);
+            const int stages = juce::jlimit(1, 16, st.currentStages);
+            const float fbBase = juce::jmap(juce::jlimit(0.1f, 10.0f, st.currentResVal), 0.1f, 10.0f, 0.0f, 0.55f);
+            const bool isWide = (st.filterType == 1 || st.filterType == 3);
+            const bool isWet  = (st.filterType == 2 || st.filterType == 3);
+            const float chSign = (isWide && ch == 1) ? -1.0f : 1.0f;
+            const float inv1pg = 1.0f / (1.0f + st.g);
+            const float G = st.ladderG;
+            const float c = 2.0f * G - 1.0f;
+            // Weight sum of (stage+1)/stages is (stages+1)/2 -> normalize to exact 1.0
+            const float normScale = 2.0f / static_cast<float>(stages * (stages + 1));
+
             float mixedPhase = 0.0f;
             float in_ap = out;
-            for (int stage = 0; stage < st.currentStages; ++stage)
+            for (int stage = 0; stage < stages; ++stage)
             {
-                const float fb = ((stage & 1) != 0) ? -fbBase : fbBase;
-                const float ap_in = std::tanh(in_ap + fb * st.pa_out_prev[stage][ch]);
-                const float v = (ap_in - st.pa_s[stage][ch]) * st.ladderG;
+                const float fb = (((stage & 1) != 0) ? -fbBase : fbBase) * chSign;
+                const float S = st.pa_s[stage][ch] * inv1pg;
+                const float twoS = 2.0f * S;
+
+                // Solve y - c*tanh(in_ap + fb*y) - 2*S = 0 (|c*fb| < 0.55 -> F' > 0.45 always)
+                float y = c * in_ap + twoS;
+                float uSat = 0.0f;
+                for (int nr = 0; nr < 5; ++nr)
+                {
+                    uSat = std::tanh(in_ap + fb * y);
+                    const float sech2 = 1.0f - uSat * uSat;
+                    const float fVal = y - c * uSat - twoS;
+                    const float fPrime = 1.0f - c * fb * sech2;
+                    const float dy = fVal / std::max(0.1f, fPrime);
+                    y -= dy;
+                    if (std::abs(dy) < 1.0e-6f)
+                    {
+                        uSat = std::tanh(in_ap + fb * y);
+                        break;
+                    }
+                }
+
+                const float v = (uSat - st.pa_s[stage][ch]) * G;
                 const float lp = v + st.pa_s[stage][ch];
                 st.pa_s[stage][ch] = lp + v;
-                const float stage_out = 2.0f * lp - ap_in;
-                st.pa_out_prev[stage][ch] = stage_out;
-                mixedPhase += stage_out * ((float)(stage + 1) / (float)st.currentStages);
+                const float stage_out = 2.0f * lp - uSat;
+                mixedPhase += stage_out * static_cast<float>(stage + 1);
                 in_ap = std::tanh(stage_out);
             }
-            // Blend (Type 0): (ドライ + ウェット) × 0.5 → 穏やかな位相干渉（構成的）
-            // Wet   (Type 2): ドライ − ウェット → 逆相ミックス → 位相キャンセルでコムノッチ発生
-            //   APF は振幅フラット（|H|=1）なのでドライ+ウェットは差が少ないが、
-            //   ドライ−ウェットは位相差分が振幅差として現れ明確なノッチが発生する
-            if (st.filterType == 0)
-                out = (out + mixedPhase) * 0.5f;
-            else
-                out = out - mixedPhase;
+            mixedPhase *= normScale;
+            out = isWet ? (out - mixedPhase) : ((out + mixedPhase) * 0.5f);
         }
 
         return out;

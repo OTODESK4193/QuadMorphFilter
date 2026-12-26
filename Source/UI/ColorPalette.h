@@ -42,31 +42,32 @@ namespace QMFonts
 
 namespace QMColors
 {
-    // ---- 基本色（setTheme で書き換わる）----
-    inline juce::Colour bg { 0xff17141f };   // ウィンドウ背景
-    inline juce::Colour panel { 0xff201c2b };   // パネル / カード背景
-    inline juce::Colour well { 0xff141220 };   // 一段沈んだ面（グラフ背景など）
-    inline juce::Colour panelLine { 0x22ffffff };   // 区切り線
-    inline juce::Colour grid { 0x14ffffff };   // グラフのグリッド
-    inline juce::Colour text { 0xffe9e3f2 };   // 主テキスト
-    inline juce::Colour textDim { 0xff8d86a0 };   // 補助テキスト
-    inline juce::Colour track { 0xff2a2536 };   // スライダー溝 / コンボ背景
+    // ---- 基本色（setTheme で書き換わる / 既定: Ableton Light）----
+    inline bool         isLight   { true };
+    inline juce::Colour bg        { 0xffd0d1d4 };   // ウィンドウ背景
+    inline juce::Colour panel     { 0xffe0e1e4 };   // パネル / カード背景
+    inline juce::Colour well      { 0xffe9eaed };   // 一段沈んだ面（グラフ背景など）
+    inline juce::Colour panelLine { 0x47141518 };   // 区切り線
+    inline juce::Colour grid      { 0x29141518 };   // グラフのグリッド
+    inline juce::Colour text      { 0xff141518 };   // 主テキスト
+    inline juce::Colour textDim   { 0xff393c43 };   // 補助テキスト
+    inline juce::Colour track     { 0xffb4b6bc };   // スライダー溝 / コンボ背景
 
-    // ---- パステルパレット（setTheme で書き換わる）----
-    inline juce::Colour mint { 0xffb5ead7 };
-    inline juce::Colour pink { 0xffffb7c5 };
-    inline juce::Colour lavender { 0xffc7ceea };
-    inline juce::Colour peach { 0xffffdac1 };
-    inline juce::Colour babyBlue { 0xffaed9f7 };
-    inline juce::Colour sage { 0xffe2f0cb };
-    inline juce::Colour rose { 0xffffb7b2 };
-    inline juce::Colour lilac { 0xffe0c3fc };
+    // ---- アクセントパレット（setTheme で書き換わる）----
+    inline juce::Colour mint      { 0xff006fb8 };
+    inline juce::Colour pink      { 0xffc23808 };
+    inline juce::Colour lavender  { 0xffd94f00 };
+    inline juce::Colour peach     { 0xffcc4600 };
+    inline juce::Colour babyBlue  { 0xff0077b8 };
+    inline juce::Colour sage      { 0xff007b94 };
+    inline juce::Colour rose      { 0xffb81a2a };
+    inline juce::Colour lilac     { 0xff00589c };
 
     // ---- セクション別アクセント（setTheme で再計算）----
-    inline juce::Colour accentFilter { 0xffaed9f7 };   // FILTER タブ
-    inline juce::Colour accentMod { 0xffe0c3fc };   // MOD タブ
-    inline juce::Colour accentOut { 0xffffb7c5 };   // OUT タブ
-    inline juce::Colour accentMorph { 0xffb5ead7 };   // XY / Morph
+    inline juce::Colour accentFilter { 0xff0077b8 };   // FILTER タブ
+    inline juce::Colour accentMod    { 0xff00589c };   // MOD タブ
+    inline juce::Colour accentOut    { 0xffc23808 };   // CONFIG / OUT タブ
+    inline juce::Colour accentMorph  { 0xff006fb8 };   // XY / Morph
 
     // ================================================================
     // テーマ定義
@@ -77,7 +78,7 @@ namespace QMColors
         juce::uint32 mint, pink, lavender, peach, babyBlue, sage, rose, lilac;
     };
 
-    inline constexpr int kNumThemes = 10;
+    inline constexpr int kNumThemes = 11;
 
     inline const std::array<Theme, kNumThemes>& themes()
     {
@@ -111,7 +112,10 @@ namespace QMColors
               0xff86dfb0,0xffff97a0,0xffbfa8ee,0xffffbe4f,0xff7cc0e0,0xffe6d84a,0xffff8f5c,0xffdf90d8 },
             // 9 Arctic — 氷の寒色が基調。オーロラの緑/紫/桃を差し色に
             { 0xff14181c,0xff1e242a,0xff0f1215,0xffe8f0f5,0xff8496a0,0xff28313a,
-              0xff6ff0d4,0xffff8fb8,0xff9fb4f5,0xffffc98a,0xff56cff5,0xffb8f07f,0xffff8f8f,0xffbf90f5 }
+              0xff6ff0d4,0xffff8fb8,0xff9fb4f5,0xffffc98a,0xff56cff5,0xffb8f07f,0xffff8f8f,0xffbf90f5 },
+            // 10 Ableton Light — Wavetable 準拠の高視認ライトテーマ (WCAG 監査済み)
+            { 0xffd0d1d4,0xffe0e1e4,0xffe9eaed,0xff141518,0xff393c43,0xffb4b6bc,
+              0xff006fb8,0xffc23808,0xffd94f00,0xffcc4600,0xff0077b8,0xff007b94,0xffb81a2a,0xff00589c }
         } };
         return t;
     }
@@ -119,7 +123,7 @@ namespace QMColors
     inline juce::StringArray getThemeNames()
     {
         return { "Midnight", "Sakura", "Ocean", "Forest", "Sunset",
-                 "Mono", "Neon", "Vaporwave", "Amber", "Arctic" };
+                 "Mono", "Neon", "Vaporwave", "Amber", "Arctic", "Ableton Light" };
     }
 
     /** いまグローバル変数に載っているテーマ番号。
@@ -133,6 +137,7 @@ namespace QMColors
         currentTheme = idx;
 
         const auto& t = themes()[(size_t)idx];
+        isLight = (idx == 10);
 
         bg = juce::Colour(t.bg);
         panel = juce::Colour(t.panel);
@@ -150,8 +155,8 @@ namespace QMColors
         rose = juce::Colour(t.rose);
         lilac = juce::Colour(t.lilac);
 
-        panelLine = text.withAlpha(0.13f);
-        grid = text.withAlpha(0.07f);
+        panelLine = text.withAlpha(isLight ? 0.28f : 0.13f);
+        grid = text.withAlpha(isLight ? 0.16f : 0.07f);
 
         accentFilter = babyBlue;
         accentMod = lilac;

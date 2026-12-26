@@ -205,7 +205,7 @@ void XYPadComponent::paint(juce::Graphics& g)
 
         if (isWait) {
             if (isDrag) {
-                g.setColour(colors[i].brighter(0.8f));
+                g.setColour(QMColors::isLight ? colors[i].darker(0.30f) : colors[i].brighter(0.8f));
                 g.fillEllipse(px.x - 8.0f, px.y - 8.0f, 16.0f, 16.0f);
             }
             else {

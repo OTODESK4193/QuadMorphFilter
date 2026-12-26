@@ -204,15 +204,14 @@ namespace TptFilter_Ladder
         const float Gprod = twoPole ? (G0 * G1) : (G0 * G1 * G2 * G3);
         u /= (1.0f + k * Gprod);
 
-        float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
         for (int nr = 0; nr < 6; ++nr)
         {
             float d0 = 1.0f, d1 = 1.0f, d2 = 1.0f, d3 = 1.0f;
-            t0 = asymTanh(u,             kBias[0], kTanhBias[0], d0);
+            const float t0 = asymTanh(u,             kBias[0], kTanhBias[0], d0);
             const float lp1 = G0 * t0 + S1;
-            t1 = asymTanh(lp1,           kBias[1], kTanhBias[1], d1);
+            const float t1 = asymTanh(lp1,           kBias[1], kTanhBias[1], d1);
             const float lp2 = G1 * t1 + S2;
-            t2 = asymTanh(lp2,           kBias[2], kTanhBias[2], d2);
+            const float t2 = asymTanh(lp2,           kBias[2], kTanhBias[2], d2);
 
             float fVal, dChain;
             if (twoPole)
@@ -223,7 +222,7 @@ namespace TptFilter_Ladder
             else
             {
                 const float lp3 = G2 * t2 + S3;
-                t3 = asymTanh(lp3,       kBias[3], kTanhBias[3], d3);
+                const float t3 = asymTanh(lp3,       kBias[3], kTanhBias[3], d3);
                 const float lp4 = G3 * t3 + S4;
                 const float y4 = std::tanh(lp4);
                 const float d4 = 1.0f - y4 * y4;

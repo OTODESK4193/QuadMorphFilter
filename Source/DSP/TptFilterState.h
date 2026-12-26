@@ -127,26 +127,11 @@ struct TptFilterState
     float form_s2[4][2] = {};
 
     // ===== Comb Filter / Waveguide Mesh 共用遅延ライン =====
-    //
-    // kCombBufSize: 1 段 1 チャンネル当たりの遅延バッファ長。
-    //
-    // 【サイズ根拠】
-    //   遅延長 = SR / cutoff、cutoff の下限は 20Hz にクランプされている。
-    //     44.1kHz →  2,205 サンプル
-    //     192kHz  →  9,600 サンプル
-    //   したがって 16384 で 192kHz まで余裕がある（約 341kHz 相当までカバー）。
-    //   メモリコスト: 8 段 × 2ch × 16384 × 4 bytes = 1.0 MB/インスタンス。
-    //   これ以上の SR では書き込みインデックスと読み出し位置が交差するため、
-    //   参照側で dInt を kCombBufMask - 1 にクランプして破綻を防いでいる。
-    //
-    // Model 6 (Comb Filter) と Model 23 (Waveguide Mesh) は排他利用のため
-    // 同じバッファを共用する（専用の wgBuffer は V1.1.0 で廃止）。
     static constexpr int kCombBufSize = 16384;
     static constexpr int kCombBufMask = kCombBufSize - 1;
 
     float combBuffer[8][2][kCombBufSize] = {};
     int   combWriteIdx[8][2] = {};
-    float comb_ap_state[8][2] = {};
     // Model 6 (Comb V1.5.4): per-sample delay smoothing + per-stage damping LP
     float combDelaySmoothed[2] = {};
     float combDampState[8][2] = {};
@@ -172,13 +157,11 @@ struct TptFilterState
     float ap_s[16][2] = {};
     float ap_G[2][16] = {};
     float ap_inv[2][16] = {};
-    float ap_out_prev[2] = {};
 
     // ===== Kilo All-Pass (Model 11 V1.5.5: Disperser smoothing) =====
     float kilo_g[16] = {};
     float kilo_target_g[16] = {};
     float kilo_R[16] = {};
-    float kilo_h[16] = {};
     float kilo_s1[16][2] = {};
     float kilo_s2[16][2] = {};
     float kiloSmoothCoef = 0.01f;
@@ -229,21 +212,81 @@ struct TptFilterState
     // 真のフィードバックループ用: 前サンプルのシフト出力を保持
     // FB増加でシフトが累積し Shepard Tone 的金属質サウンドを生む
     float bodeOutPrev[2] = {};
+    float bodeShiftHz = 0.0f;
+    float bodePhaseInc = 0.0f;
+    float bodeDcX1[2] = {};
+    float bodeDcY1[2] = {};
 
-    // ===== Z-Plane 2D Morph =====
+    // ===== Z-Plane 2D Morph (Model 25 V1.6.0: 4 maps + log-domain interp) =====
+    struct ZPlaneMaps
+    {
+        static constexpr float fA[4][7] = {
+            { 730, 1090, 2440, 4000, 6000, 8000, 10000 }, // 0: Vocal
+            { 280,  620, 1250, 2200, 3600, 5600,  8400 }, // 1: Brass
+            { 500, 1400, 2900, 4800, 7600,11000, 14800 }, // 2: Glass
+            {  65,  140,  320, 1800, 5200, 9600, 15200 }  // 3: Sub-Air
+        };
+        static constexpr float qA[4][7] = {
+            { 4.0f, 4.0f, 3.0f, 1.0f, 1.0f, 1.0f, 1.0f },
+            { 2.8f, 3.5f, 3.2f, 2.5f, 1.8f, 1.2f, 0.9f },
+            { 2.2f, 4.5f, 5.2f, 4.8f, 4.0f, 3.2f, 2.4f },
+            { 3.8f, 2.6f, 1.4f, 0.8f, 2.2f, 3.2f, 3.6f }
+        };
+        static constexpr float fB[4][7] = {
+            { 200,  500, 1200, 2800, 5000, 8500, 12000 },
+            { 180,  420,  900, 1650, 2900, 4900,  9000 },
+            { 360,  950, 2100, 3900, 6800,10400, 16000 },
+            {  90,  220,  600, 2600, 6800,11800, 16500 }
+        };
+        static constexpr float qB[4][7] = {
+            { 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f },
+            { 1.0f, 1.2f, 1.1f, 0.9f, 0.8f, 0.7f, 0.7f },
+            { 1.2f, 2.5f, 3.2f, 3.5f, 3.8f, 4.0f, 3.5f },
+            { 1.2f, 0.9f, 0.7f, 0.6f, 1.2f, 1.8f, 2.2f }
+        };
+        static constexpr float fC[4][7] = {
+            { 300,  870, 2240, 4000, 6000, 8000, 10000 },
+            { 420,  980, 1780, 3100, 5100, 7800, 12000 },
+            { 720, 1950, 3500, 5900, 8900,12800, 16800 },
+            {  55,  110,  240, 1100, 4100, 8200, 13800 }
+        };
+        static constexpr float qC[4][7] = {
+            { 5.0f, 4.0f, 2.0f, 1.0f, 1.0f, 1.0f, 1.0f },
+            { 3.8f, 4.6f, 4.2f, 3.0f, 2.2f, 1.5f, 1.0f },
+            { 3.4f, 5.5f, 6.2f, 5.8f, 5.0f, 4.0f, 3.0f },
+            { 5.0f, 3.6f, 2.0f, 1.0f, 2.8f, 4.2f, 4.8f }
+        };
+        static constexpr float fD[4][7] = {
+            {  80,  120,  200, 4000, 8000,12000, 16000 },
+            { 130,  310,  760, 1500, 3200, 6400, 11500 },
+            { 280,  820, 1750, 3300, 6100, 9900, 15400 },
+            { 110,  260,  740, 3400, 7900,12600, 17200 }
+        };
+        static constexpr float qD[4][7] = {
+            { 3.0f, 2.0f, 1.0f, 1.0f, 2.0f, 3.0f, 4.0f },
+            { 2.0f, 2.4f, 2.0f, 1.6f, 1.4f, 1.2f, 1.0f },
+            { 1.8f, 3.2f, 4.0f, 4.2f, 4.5f, 3.8f, 3.0f },
+            { 2.4f, 1.8f, 1.2f, 0.9f, 2.6f, 3.8f, 4.6f }
+        };
+    };
+
     std::array<BiquadCoeffs, 7> zplaneCoeffs{};
+    float zp_target_g[7] = {};
     float zplane_s1[7][2] = {};
     float zplane_s2[7][2] = {};
     float zp_fc[7] = {};
     float zp_q[7] = {};
+    bool  zpHasPrevG = false;
 
     // ===== Phased Array =====
     // Model 26: Slope 最大 16 段 (slopeIdx=3) に対応するため 16 段分確保。
     float pa_s[16][2] = {};
-    float pa_out_prev[16][2] = {};
 
-    // ===== Nyquist Anti-alias =====
-    // Model 27: Slope=0→2段, 1→4段, 2→6段, 3→8段 に対応するため8段分確保
+    // ===== Nyquist Anti-alias (Model 27 V1.6.1: precomputed Butterworth + Clean/Warm/Bright) =====
+    // Slope=0->2, 1->4, 2->6, 3->8 stages (24/48/72/96 dB/oct)
+    float aa_g = 0.0f;
+    float aa_R[8] = {};
+    float aa_h[8] = {};
     float aa_s1[8][2] = {};
     float aa_s2[8][2] = {};
 

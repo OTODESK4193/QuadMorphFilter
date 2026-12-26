@@ -92,6 +92,43 @@ namespace TptFilter_AnalogEmulation
                     + st.modal_g[b] * st.modal_g[b]);
             }
         }
+        // ----- Model 27: Nyquist Anti-alias (V1.6.1: Butterworth + Clean/Warm/Bright) -----
+        // Ascending-Q Butterworth poles (orders 4/8/12/16 = 24/48/72/96 dB/oct).
+        // Pure TPT-BLT keeps passband dead flat and drives Nyquist stopband to -inf.
+        // Type: 0=Clean, 1=Warm (soft-knee tanh rounding), 2=Bright (crisper corner Q).
+        else if (st.filterModel == 27)
+        {
+            const float sr = static_cast<float>(st.sampleRate);
+            const float safeFc = std::clamp(fc, 20.0f, sr * 0.45f);
+            const float g = std::tan(juce::MathConstants<float>::pi * safeFc / sr);
+            const int stages = juce::jlimit(2, 8, st.currentStages);
+            const int order = stages * 2;
+            const float resNorm = juce::jlimit(0.0f, 1.0f, (res - 0.1f) * (1.0f / 9.9f));
+            const float qRes = std::pow(resNorm, 1.4f);
+
+            st.aa_g = g;
+            for (int k = 0; k < stages; ++k)
+            {
+                const int pIdx = (stages - 1) - k;
+                const float theta = juce::MathConstants<float>::pi
+                    * (2.0f * static_cast<float>(pIdx) + 1.0f) / (2.0f * static_cast<float>(order));
+                float q = 1.0f / (2.0f * std::sin(theta));
+                if (k == stages - 1)
+                {
+                    if (st.filterType == 0)      q *= (1.0f + 3.2f * qRes);
+                    else if (st.filterType == 1) q *= (1.0f + 2.2f * qRes);
+                    else                         q *= (1.18f + 3.8f * qRes);
+                    q = std::min(24.0f, q);
+                }
+                else if (st.filterType == 2 && k == stages - 2)
+                {
+                    q = std::min(18.0f, q * (1.08f + 1.0f * qRes));
+                }
+                const float R = 1.0f / (2.0f * q);
+                st.aa_R[k] = R;
+                st.aa_h[k] = 1.0f / (1.0f + 2.0f * R * g + g * g);
+            }
+        }
     }
 
     float processSample(int channel, float x, TptFilterState& st)
@@ -188,36 +225,27 @@ namespace TptFilter_AnalogEmulation
             else if (st.filterType == 2) out = out * 0.5f - modalMix;
             else                         out = std::tanh(modalMix * 2.0f);
         }
-        // ----- Model 27: Nyquist Anti-alias -----
-        // 超急峻なLPFをカスケードSVFで構成する。電子音楽的な「デジタルらしい切り捨て」サウンド。
-        // Cutoff: カットオフ周波数（ナイキスト付近まで設定可能）
-        // Res:    各段のQ（フィルター特性）。小=Butterworth的, 大=ピーキー（カットオフ付近が盛り上がる）
-        //   Q = 0.5(res=0.1) 〜 3.0(res=10) にマップ
-        //   Q=0.707=Butterworthが各段最もフラットな通過域を持つ
-        // Slope:  段数（急峻さ）
-        //   Slope 0 = 2段 (24 dB/oct)
-        //   Slope 1 = 4段 (48 dB/oct, 旧デフォルト)
-        //   Slope 2 = 6段 (72 dB/oct)
-        //   Slope 3 = 8段 (96 dB/oct)
+        // ----- Model 27: Nyquist Anti-alias (V1.6.1: precomputed Butterworth + Clean/Warm/Bright) -----
         else if (m == 27)
         {
-            float aa_g = st.g;
-            // Reso → Q: 各段のキャラクターを制御（0.5=Bessel的, 0.707=Butterworth, 3.0=ピーキー）
-            float aa_Q = juce::jmap(st.currentResVal, 0.1f, 10.0f, 0.5f, 3.0f);
-            float aa_R = 1.0f / (2.0f * aa_Q);
-            float aa_h = 1.0f / (1.0f + 2.0f * aa_R * aa_g + aa_g * aa_g);
-            // currentStages はsetSlope()で Slope 0→2, 1→4, 2→6, 3→8 に設定済み
+            const float aa_g = st.aa_g;
             const int aa_stages = juce::jlimit(2, 8, st.currentStages);
+            if (st.filterType == 1) // Warm: soft-knee rounding into the brickwall
+                out = std::tanh(out * 1.25f) * (1.0f / 1.25f);
             for (int stage = 0; stage < aa_stages; ++stage)
             {
-                float hp = (out - (2.0f * aa_R + aa_g) * st.aa_s1[stage][ch]
+                const float aa_R = st.aa_R[stage];
+                const float aa_h = st.aa_h[stage];
+                const float hp = (out - (2.0f * aa_R + aa_g) * st.aa_s1[stage][ch]
                     - st.aa_s2[stage][ch]) * aa_h;
-                float bp = aa_g * hp + st.aa_s1[stage][ch];
-                float lp = aa_g * bp + st.aa_s2[stage][ch];
+                const float bp = aa_g * hp + st.aa_s1[stage][ch];
+                const float lp = aa_g * bp + st.aa_s2[stage][ch];
                 st.aa_s1[stage][ch] = aa_g * hp + bp;
                 st.aa_s2[stage][ch] = aa_g * bp + lp;
                 out = lp;
             }
+            if (st.filterType == 1) // Warm: velvety post-brickwall rounding
+                out = std::tanh(out * 1.25f) * (1.0f / 1.25f);
         }
 
         return out;

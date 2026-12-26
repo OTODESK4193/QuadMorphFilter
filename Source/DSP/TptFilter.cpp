@@ -139,7 +139,7 @@ void TptFilter::reset()
             state.ms20_dc_x1[stage][ch] = 0.0f; state.ms20_dc_y1[stage][ch] = 0.0f;
             state.dp_s1[stage][ch] = 0.0f; state.dp_s2[stage][ch] = 0.0f;
             for (int pole = 0; pole < 4; ++pole) state.zdfState[stage][ch][pole] = 0.0f;
-            state.combWriteIdx[stage][ch] = 0; state.comb_ap_state[stage][ch] = 0.0f;
+            state.combWriteIdx[stage][ch] = 0;
             state.combDampState[stage][ch] = 0.0f;
             std::fill(std::begin(state.combBuffer[stage][ch]),
                       std::end  (state.combBuffer[stage][ch]), 0.0f);
@@ -150,10 +150,6 @@ void TptFilter::reset()
     for (int stage = 8; stage < 16; ++stage)
         for (int ch = 0; ch < 2; ++ch)
             state.pa_s[stage][ch] = 0.0f;
-
-    for (int stage = 0; stage < 16; ++stage)
-        for (int ch = 0; ch < 2; ++ch)
-            state.pa_out_prev[stage][ch] = 0.0f;
 
     // Phaser / Kilo
     for (int stage = 0; stage < 16; ++stage)
@@ -198,6 +194,7 @@ void TptFilter::reset()
         }
     }
     state.kiloHasPrevG = false;
+    state.zpHasPrevG = false;
 
     // 決定論的ノイズシード初期化
     state.noiseRng[0] = 0x13579BDFu;
@@ -209,9 +206,9 @@ void TptFilter::reset()
         state.rmsIn[ch] = 0.0f; state.rmsOut[ch] = 0.0f; state.agcGain[ch] = 1.0f;
         state.srrPhase[ch] = 0.0f; state.srrHeld[ch] = 0.0f; state.srrPrevHeld[ch] = 0.0f;
         state.combDelaySmoothed[ch] = 0.0f;
-        state.ap_out_prev[ch] = 0.0f;
         state.lpgEnv[ch] = 0.0f; state.bodePhase[ch] = 0.0f;
         state.bodeOutPrev[ch] = 0.0f;
+        state.bodeDcX1[ch] = 0.0f; state.bodeDcY1[ch] = 0.0f;
         state.hilbertDelayA[ch] = 0.0f;
         for (int f = 0; f < 4; ++f) { state.form_s1[f][ch] = 0.0f; state.form_s2[f][ch] = 0.0f; }
         for (int b = 0; b < TptFilterState::numModalBands; ++b) {
@@ -269,6 +266,10 @@ void TptFilter::setModel(int newModel)
     {
         state.kiloHasPrevG = false;
     }
+    else if (newModel == 25)
+    {
+        state.zpHasPrevG = false;
+    }
     lastCutoff = -1.0f;
     // Auto モードではモデルごとに最適な OS ファクターへ切り替える。
     // 【V1.1.0】以前はここで rebuildOversampler() が走り、Model を回すたびに
@@ -292,7 +293,7 @@ void TptFilter::setType(int newType)
     if (state.filterType != newType
         && (state.filterModel == 5 || state.filterModel == 8
             || state.filterModel == 11 || state.filterModel == 17
-            || state.filterModel == 20))
+            || state.filterModel == 20 || state.filterModel == 27))
         lastCutoff = -1.0f;
     state.filterType = newType;
 }
@@ -360,7 +361,6 @@ void TptFilter::setSlope(int index)
             for (int s = 0; s < 8; ++s)
                 for (int ch = 0; ch < 2; ++ch) {
                     state.combWriteIdx[s][ch] = 0;
-                    state.comb_ap_state[s][ch] = 0.0f;
                     std::fill(std::begin(state.combBuffer[s][ch]),
                               std::end  (state.combBuffer[s][ch]), 0.0f);
                     state.s1[s][ch] = 0.0f;
@@ -469,7 +469,7 @@ int TptFilter::getAutoOsFactor(int m) noexcept
 
 void TptFilter::updateCoefficients()
 {
-    float smoothCoef = 1.0f - std::exp(-1.0f / (0.01f * (state.sampleRate / 16.0f)));
+    float smoothCoef = 1.0f - std::exp(-1.0f / (0.01f * (static_cast<float>(state.sampleRate) / 16.0f)));
     state.smoothedDigitalCutoff += smoothCoef * (targetCutoff - state.smoothedDigitalCutoff);
     float currentRes = lastRes + smoothCoef * (targetRes - lastRes);
 
@@ -482,11 +482,11 @@ void TptFilter::updateCoefficients()
 
     const int m = state.filterModel;
 
-    if (m == 5 || m == 21 || m == 22)
+    if (m == 5 || m == 21 || m == 22 || m == 27)
         TptFilter_AnalogEmulation::updateCoeffs(state);
     else if (m >= 17 && m <= 20)
         TptFilter_DigitalPrecision::updateCoeffs(state);
-    else if (m == 8 || m == 11 || m == 25)
+    else if (m == 8 || m == 11 || m == 24 || m == 25)
         TptFilter_Spectral::updateCoeffs(state);
     else if (m == 2)
         TptFilter_Ladder::updateCoeffs(state);
@@ -525,9 +525,9 @@ void TptFilter::updateCoefficients()
             state.h = 1.0f / (1.0f + 2.0f * state.R * state.g + state.g * state.g);
         }
         else if (m == 4 || m == 6 || m == 7 || m == 9 ||
-                 m == 16 || m == 21 || m == 23 || m == 26 || m == 27)
+                 m == 16 || m == 23 || m == 26)
         {
-            float adjRes = currentRes * ((m != 7 && m != 14 && m != 21) ? state.scalerSVF : 1.0f);
+            float adjRes = currentRes * ((m != 7) ? state.scalerSVF : 1.0f);
             state.R = 1.0f / (2.0f * adjRes);
             state.h = 1.0f / (1.0f + 2.0f * state.R * state.g + state.g * state.g);
             state.svfNyqMatch = 0.0f;

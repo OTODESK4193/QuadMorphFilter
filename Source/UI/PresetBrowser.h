@@ -36,33 +36,19 @@ public:
 
         catList.setModel(&catModel); subList.setModel(&subModel); fileList.setModel(&fileModel);
         catList.setRowHeight(34); subList.setRowHeight(28); fileList.setRowHeight(26);
-        catList.setColour(juce::ListBox::backgroundColourId, QMColors::well);
-        subList.setColour(juce::ListBox::backgroundColourId, QMColors::well.brighter(0.03f));
-        fileList.setColour(juce::ListBox::backgroundColourId, QMColors::well.brighter(0.06f));
         for (auto* l : { &catList, &subList, &fileList }) addAndMakeVisible(*l);
 
-        auto styleEdit = [](juce::TextEditor& e, const juce::String& hint)
-        {
-            e.setColour(juce::TextEditor::backgroundColourId, QMColors::well);
-            e.setColour(juce::TextEditor::textColourId, QMColors::text);
-            e.setColour(juce::TextEditor::outlineColourId, QMColors::panelLine);
-            e.setTextToShowWhenEmpty(hint, QMColors::textDim);
-        };
-        addAndMakeVisible(searchBox); styleEdit(searchBox, "Search...");
+        addAndMakeVisible(searchBox);
         searchBox.onTextChange = [this] { updateFiles(); };
-        addAndMakeVisible(nameBox);   styleEdit(nameBox, "Preset name");
-        addAndMakeVisible(subBox);    styleEdit(subBox, "Subcategory (optional)");
+        addAndMakeVisible(nameBox);
+        addAndMakeVisible(subBox);
 
-        auto styleBtn = [](juce::TextButton& b, juce::Colour on)
-        {
-            b.setColour(juce::TextButton::buttonColourId, QMColors::track);
-            b.setColour(juce::TextButton::buttonOnColourId, on);
-            b.setColour(juce::TextButton::textColourOffId, QMColors::text);
-        };
-        addAndMakeVisible(randomBtn); randomBtn.setButtonText("Random"); styleBtn(randomBtn, QMColors::peach);
-        addAndMakeVisible(saveBtn);  saveBtn.setButtonText("Save");   styleBtn(saveBtn, QMColors::accentMorph);
-        addAndMakeVisible(initBtn);  initBtn.setButtonText("Init");   styleBtn(initBtn, QMColors::accentFilter);
-        addAndMakeVisible(closeBtn); closeBtn.setButtonText("Close"); styleBtn(closeBtn, QMColors::rose);
+        addAndMakeVisible(randomBtn); randomBtn.setButtonText("Random");
+        addAndMakeVisible(saveBtn);   saveBtn.setButtonText("Save");
+        addAndMakeVisible(initBtn);   initBtn.setButtonText("Init");
+        addAndMakeVisible(closeBtn);  closeBtn.setButtonText("Close");
+
+        refreshTheme();
 
         // ヘッダーの RANDOM は「新しいパッチを作る」ボタン。
         // こちらは「今見えている一覧から 1 つ選んで読む」ボタンで別物。
@@ -79,6 +65,50 @@ public:
     }
 
     void refresh() { scan(); updateSubCategories(); }
+
+    /** Re-apply colours on theme switch (including Ableton Light high-contrast mode). */
+    void refreshTheme()
+    {
+        const auto catBg  = QMColors::isLight ? QMColors::panel.darker(0.10f) : QMColors::well;
+        const auto subBg  = QMColors::isLight ? QMColors::panel.darker(0.05f) : QMColors::well.brighter(0.03f);
+        const auto fileBg = QMColors::isLight ? QMColors::panel               : QMColors::well.brighter(0.06f);
+        catList.setColour(juce::ListBox::backgroundColourId, catBg);
+        subList.setColour(juce::ListBox::backgroundColourId, subBg);
+        fileList.setColour(juce::ListBox::backgroundColourId, fileBg);
+
+        auto styleEdit = [](juce::TextEditor& e, const juce::String& hint)
+        {
+            e.setColour(juce::TextEditor::backgroundColourId,
+                        QMColors::isLight ? QMColors::well : QMColors::well);
+            e.setColour(juce::TextEditor::textColourId, QMColors::text);
+            e.setColour(juce::TextEditor::outlineColourId, QMColors::panelLine);
+            e.setColour(juce::TextEditor::focusedOutlineColourId, QMColors::accentFilter);
+            e.applyColourToAllText(QMColors::text, true);
+            e.setTextToShowWhenEmpty(hint, QMColors::textDim);
+            e.repaint();
+        };
+        styleEdit(searchBox, "Search...");
+        styleEdit(nameBox,   "Preset name");
+        styleEdit(subBox,    "Subcategory (optional)");
+
+        auto styleBtn = [](juce::TextButton& b, juce::Colour on)
+        {
+            b.setColour(juce::TextButton::buttonColourId, QMColors::track);
+            b.setColour(juce::TextButton::buttonOnColourId, on);
+            b.setColour(juce::TextButton::textColourOffId, QMColors::text);
+            b.setColour(juce::TextButton::textColourOnId, QMColors::text);
+            b.repaint();
+        };
+        styleBtn(randomBtn, QMColors::peach);
+        styleBtn(saveBtn,   QMColors::accentMorph);
+        styleBtn(initBtn,   QMColors::accentFilter);
+        styleBtn(closeBtn,  QMColors::rose);
+
+        catList.repaint();
+        subList.repaint();
+        fileList.repaint();
+        repaint();
+    }
 
     void paint(juce::Graphics& g) override
     {
@@ -389,7 +419,9 @@ private:
         {
             if (owner == nullptr) return;
             const bool a = (r == owner->selCat);
-            if (a) g.fillAll(QMColors::accentFilter.withAlpha(0.18f));
+            const auto activeBg   = QMColors::isLight ? QMColors::mint.withAlpha(0.24f) : QMColors::accentFilter.withAlpha(0.18f);
+            const auto inactiveBg = QMColors::isLight ? QMColors::panel.darker(0.10f)   : juce::Colours::transparentBlack;
+            g.fillAll(a ? activeBg : inactiveBg);
             g.setColour(a ? QMColors::text : QMColors::textDim);
             g.setFont(juce::Font(juce::FontOptions(14.0f, juce::Font::bold)));
             g.drawText(owner->categories[r], 12, 0, w - 20, h, juce::Justification::centredLeft);
@@ -408,7 +440,9 @@ private:
         {
             if (owner == nullptr) return;
             const bool a = (r == owner->selSub);
-            if (a) g.fillAll(QMColors::accentFilter.withAlpha(0.14f));
+            const auto activeBg   = QMColors::isLight ? QMColors::mint.withAlpha(0.22f) : QMColors::accentFilter.withAlpha(0.14f);
+            const auto inactiveBg = QMColors::isLight ? QMColors::panel.darker(0.05f)   : juce::Colours::transparentBlack;
+            g.fillAll(a ? activeBg : inactiveBg);
             g.setColour(a ? QMColors::text : QMColors::textDim);
             g.setFont(juce::Font(juce::FontOptions(12.5f)));
             g.drawText(owner->subCategories[r], 12, 0, w - 20, h, juce::Justification::centredLeft);
@@ -435,7 +469,7 @@ private:
 
             auto drawStar = [&g, h](bool fav)
             {
-                g.setColour(fav ? QMColors::peach : QMColors::textDim.withAlpha(0.45f));
+                g.setColour(fav ? QMColors::peach : QMColors::textDim.withAlpha(QMColors::isLight ? 0.55f : 0.45f));
                 g.setFont(juce::Font(juce::FontOptions(15.0f)));
                 g.drawText(fav ? starFilled() : starHollow(), 6, 0, 20, h, juce::Justification::centred);
             };
@@ -443,7 +477,7 @@ private:
             auto drawSelection = [&g, h](bool sel)
             {
                 if (!sel) return;
-                g.fillAll(QMColors::accentFilter.withAlpha(0.16f));
+                g.fillAll(QMColors::isLight ? QMColors::mint.withAlpha(0.24f) : QMColors::accentFilter.withAlpha(0.16f));
                 g.setColour(QMColors::accentFilter);
                 g.fillRect(0, 0, 3, h);
             };
