@@ -574,26 +574,41 @@ float FilterVisualizer::magnitudeFor(float freq, const Snapshot& sn)
     }
     else if (modelIdx == 21)
     {
-        const float d = 1.0f / 0.707f;
-        const float w_lpg = freq / freqLimit;
-        mag = 1.0f / std::sqrt(std::pow(1.0f - w_lpg * w_lpg, 2.0f) + std::pow(w_lpg * d, 2.0f));
+        if (t == 2)
+        {
+            mag = 1.0f; // VCA mode passes flat spectrum
+        }
+        else
+        {
+            const float env = juce::jlimit(0.0f, 1.0f, std::log10(std::max(20.0f, fc) / 20.0f) / 3.0f);
+            const float q = 0.55f + 0.40f * env;
+            const float d = 1.0f / q;
+            const float w_lpg = freq / freqLimit;
+            mag = 1.0f / std::sqrt(std::pow(1.0f - w_lpg * w_lpg, 2.0f) + std::pow(w_lpg * d, 2.0f));
+        }
     }
     else if (modelIdx == 22)
     {
-        // Modal Resonator
-        const float inharmonicity = juce::jmap(res, 0.1f, 10.0f, 1.0f, 2.5f);
+        // Modal Resonator V1.5.9: unity-peak BP + Nyquist fade-out
+        const float sr = (sn.sampleRate > 1000.0f) ? sn.sampleRate : 48000.0f;
+        const float nyqFadeStart = sr * 0.38f;
+        const float nyqLimit = sr * 0.45f;
+        const float inharmonicity = juce::jmap(juce::jlimit(0.1f, 10.0f, res), 0.1f, 10.0f, 1.0f, 2.5f);
         static constexpr float qBaseVis[3] = { 5.0f, 15.0f, 50.0f };
         const float qBase = qBaseVis[juce::jlimit(0, 2, slopeIdx)];
 
         float mag_sum = 0.0f;
         for (int b = 0; b < 8; ++b)
         {
-            const float bFreq = std::clamp(fc * std::pow((float)(b + 1), inharmonicity), 20.0f, 20000.0f);
-            const float sw = freq / bFreq;
-            const float q = qBase / std::sqrt((float)(b + 1));
+            const float rawFreq = fc * std::pow((float)(b + 1), inharmonicity);
+            if (rawFreq >= nyqLimit) continue;
+            const float fade = (rawFreq > nyqFadeStart)
+                ? (nyqLimit - rawFreq) / (nyqLimit - nyqFadeStart) : 1.0f;
+            const float sw = freq / std::max(20.0f, rawFreq);
+            const float q = std::max(0.5f, qBase / std::sqrt((float)(b + 1)));
             const float d = 1.0f / q;
-            mag_sum += (1.0f / std::sqrt(std::pow(1.0f - sw * sw, 2.0f) + std::pow(sw * d, 2.0f)))
-                * sw * (1.0f / std::sqrt((float)(b + 1)));
+            mag_sum += ((sw * d) / std::sqrt(std::pow(1.0f - sw * sw, 2.0f) + std::pow(sw * d, 2.0f)))
+                * (1.0f / std::sqrt((float)(b + 1))) * fade;
         }
         mag = mag_sum;
     }

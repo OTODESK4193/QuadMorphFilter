@@ -66,9 +66,9 @@ namespace
         /* 18 */ "Chebyshev  -  Ascending-Q Type I with steep shoulder and pass-band ripple.",
         /* 19 */ "Bessel  -  Exact Bessel-Thomson poles morphed toward Butterworth. Preserves transients.",
         /* 20 */ "Elliptic  -  Distributed Cauer stopband zeros (LP/HP mirrored) for cliff-wall roll-off.",
-        /* 21 */ "Vactrol LPG  -  Low-pass gate. Level and brightness move together, Buchla style.",
-        /* 22 */ "Modal Res  -  Eight tuned resonant bands. Struck-object and bell-like tones.",
-        /* 23 */ "Waveguide  -  Delay loop with scattering.  Cutoff = pitch, Res = decay.",
+        /* 21 */ "Vactrol LPG  -  Buchla 292 style Both/LP/VCA with nonlinear CdS decay tail.",
+        /* 22 */ "Modal Res  -  8 unity-peak resonant bands with Nyquist fade & stereo spread.",
+        /* 23 */ "Waveguide  -  Cubic-Lagrange delay loop with detuned mesh & HF damping.",
         /* 24 */ "Bode Shifter  -  Hilbert frequency shifter.  Res = feedback, for metallic Shepard tones.",
         /* 25 */ "2D Morph  -  Seven biquads morphed by pole placement. Evolving spectral shapes.",
         /* 26 */ "Phased Array  -  Multi-stage all-pass stereo decorrelation. Widens without chorusing.",
@@ -462,7 +462,8 @@ void FilterPanel::refreshGroupControls(Group& g, const juce::String& suffix, int
         case 11: setTypeTexts("Lin", "Log", "Mirror", "Rand");         break; // Phase Shift
         case 24: setTypeTexts("Up", "Down", "HP", "Notch");            break; // Bode Shifter
         case 26: setTypeTexts("Blend", "BP", "Wet", "Notch");          break; // Phased Array
-        case 22: setTypeTexts("Type0", "Type1", "Type2", "Type3");     break; // Modal Res
+        case 21: setTypeTexts("Both", "LP", "VCA", "Notch");         break; // Vactrol LPG
+        case 22: setTypeTexts("Wet", "Add", "Sub", "Sat");             break; // Modal Res
         case 4:  setTypeTexts("Warm", "Focus", "Bright", "Hollow");    break; // Bitcrush
         case 5:  setTypeTexts("Female", "Male", "Child", "Monster");   break; // Formant VTL
         case 6:  setTypeTexts("Warm", "Metal", "Comb", "Phase");       break; // Comb

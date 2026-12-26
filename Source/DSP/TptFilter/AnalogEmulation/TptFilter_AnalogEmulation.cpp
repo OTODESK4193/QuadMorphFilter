@@ -49,31 +49,44 @@ namespace TptFilter_AnalogEmulation
                     + st.form_g[f] * st.form_g[f]);
             }
         }
-        // ----- Model 22: Modal Resonator -----
-        // Cutoff: 基本周波数（基音モードの共振周波数）
-        // Res: 非調波性（Inharmonicity）。1.0=倍音列, 2.5=金属打楽器的な非調和
-        // Slope: モードのQ（減衰の長さ）
-        //   Slope 0 = Low-Q  (q_base=5,  木材・弦・マリンバ的な素早い減衰)
-        //   Slope 1 = Mid-Q  (q_base=15, 中間的なサウンド)
-        //   Slope 2 = High-Q (q_base=50, 金属・鐘・シンバル的な長い残響)
-        //   各バンドは高次になるほど自然減衰: q = qBase / sqrt(b+1)
+        // ----- Model 21: Vactrol LPG (V1.5.9: Buchla 292 precomputed CdS decay) -----
+        else if (st.filterModel == 21)
+        {
+            const float sr = static_cast<float>(st.sampleRate);
+            st.lpgTargetEnv = juce::jlimit(0.0f, 1.0f, std::log10(std::max(20.0f, fc) / 20.0f) / 3.0f);
+
+            static constexpr float attackTimeTable[3] = { 0.001f, 0.005f, 0.020f };
+            const float attackTime = attackTimeTable[juce::jlimit(0, 2, st.slopeIdx)];
+            const float releaseTime = juce::jmap(juce::jlimit(0.1f, 10.0f, res), 0.1f, 10.0f, 0.05f, 2.0f);
+            st.lpgAttackCoef      = 1.0f - std::exp(-1.0f / (attackTime * sr));
+            st.lpgReleaseCoef     = 1.0f - std::exp(-1.0f / (releaseTime * sr));
+            st.lpgTailReleaseCoef = 1.0f - std::exp(-1.0f / (releaseTime * 3.2f * sr));
+        }
+        // ----- Model 22: Modal Resonator (V1.5.9: Nyquist fade-out + unity BP) -----
         else if (st.filterModel == 22)
         {
-            float baseFreq = std::clamp(fc, 20.0f, (float)st.sampleRate * 0.45f);
-            float inharmonicity = juce::jmap(res, 0.1f, 10.0f, 1.0f, 2.5f);
+            const float sr = static_cast<float>(st.sampleRate);
+            const float nyqFadeStart = sr * 0.38f;
+            const float nyqLimit     = sr * 0.45f;
+            const float baseFreq = std::clamp(fc, 20.0f, nyqLimit);
+            const float inharmonicity = juce::jmap(juce::jlimit(0.1f, 10.0f, res), 0.1f, 10.0f, 1.0f, 2.5f);
 
-            // Slope→Q変換テーブル
-            constexpr float qBaseTable[3] = { 5.0f, 15.0f, 50.0f };
+            static constexpr float qBaseTable[3] = { 5.0f, 15.0f, 50.0f };
             const float qBase = qBaseTable[juce::jlimit(0, 2, st.slopeIdx)];
 
             for (int b = 0; b < TptFilterState::numModalBands; ++b)
             {
-                float bFreq = std::clamp(baseFreq * std::pow((float)(b + 1), inharmonicity),
-                    20.0f, (float)st.sampleRate * 0.45f);
-                float wd = juce::MathConstants<float>::pi * bFreq / (float)st.sampleRate;
+                const float rawFreq = baseFreq * std::pow(static_cast<float>(b + 1), inharmonicity);
+                const float baseWeight = 1.0f / std::sqrt(static_cast<float>(b + 1));
+                float fade = 1.0f;
+                if (rawFreq >= nyqLimit)          fade = 0.0f;
+                else if (rawFreq > nyqFadeStart)  fade = (nyqLimit - rawFreq) / (nyqLimit - nyqFadeStart);
+                st.modal_gain[b] = baseWeight * fade;
+
+                const float bFreq = std::clamp(rawFreq, 20.0f, nyqLimit);
+                const float wd = juce::MathConstants<float>::pi * bFreq / sr;
                 st.modal_g[b] = std::tan(wd);
-                // 高次バンドほど減衰が速い（物理的に自然な特性）
-                float q = qBase / std::sqrt((float)(b + 1));
+                const float q = std::max(0.5f, qBase / std::sqrt(static_cast<float>(b + 1)));
                 st.modal_R[b] = 1.0f / (2.0f * q);
                 st.modal_h[b] = 1.0f / (1.0f + 2.0f * st.modal_R[b] * st.modal_g[b]
                     + st.modal_g[b] * st.modal_g[b]);
@@ -112,57 +125,65 @@ namespace TptFilter_AnalogEmulation
                 out = std::tanh(out_formant * kSatDrive) * kInvSatDrive;
             }
         }
-        // ----- Model 21: Vactrol LPG -----
-        // Cutoff: LPGの開口量（Cvとして機能）。上=開く=明るく大きい音、下=閉じる=暗く小さい音
-        // Res:    Vacトロールのリリース時間（Decay）。小=素早く閉じる, 大=ゆっくり余韻
-        // Slope:  Vacトロールのアタック速度（LEDの応答特性を模倣）
-        //   Slope 0 = Fast   (1ms:  LED素子が高速なタイプ、クリスプなゲート)
-        //   Slope 1 = Medium (5ms:  標準的なVacトロール挙動)
-        //   Slope 2 = Slow   (20ms: 鈍いLED、なめらかなスウェル感)
+        // ----- Model 21: Vactrol LPG (V1.5.9: Both / LP / VCA + nonlinear CdS tail) -----
         else if (m == 21)
         {
-            float targetEnv = std::log10(st.smoothedDigitalCutoff / 20.0f) / 3.0f;
-            float currentEnv = st.lpgEnv[ch];
+            const float targetEnv = st.lpgTargetEnv;
+            float env = st.lpgEnv[ch];
+            // State-dependent 2-stage CdS decay: fast drop when bright, lingering tail when dark
+            const float relCoef = st.lpgTailReleaseCoef + env * (st.lpgReleaseCoef - st.lpgTailReleaseCoef);
+            const float coef = (targetEnv > env) ? st.lpgAttackCoef : relCoef;
+            env = juce::jlimit(0.0f, 1.0f, env + coef * (targetEnv - env));
+            st.lpgEnv[ch] = env;
 
-            // Slope → アタック時間テーブル（ms）
-            constexpr float attackTimeTable[3] = { 0.001f, 0.005f, 0.020f };
-            const float attackTime = attackTimeTable[juce::jlimit(0, 2, st.slopeIdx)];
-            float attackCoef = 1.0f - std::exp(-1.0f / (attackTime * (float)st.sampleRate));
+            const float vcaGain = env * env + 0.001f;
+            if (st.filterType == 2) // VCA mode
+            {
+                out = std::tanh(out * 1.05f) * (1.0f / 1.05f) * vcaGain;
+            }
+            else
+            {
+                const float sr = static_cast<float>(st.sampleRate);
+                const float lpgFc = juce::jlimit(20.0f, std::min(15000.0f, sr * 0.45f),
+                    20.0f * std::pow(1000.0f, env));
+                const float lpgG = std::tan(juce::MathConstants<float>::pi * lpgFc / sr);
+                const float lpgQ = 0.55f + 0.40f * env;
+                const float lpgR = 1.0f / (2.0f * lpgQ);
+                const float lpgH = 1.0f / (1.0f + 2.0f * lpgR * lpgG + lpgG * lpgG);
 
-            float releaseTime = juce::jmap(st.currentResVal, 0.1f, 10.0f, 0.05f, 2.0f);
-            float releaseCoef = 1.0f - std::exp(-1.0f / (releaseTime * (float)st.sampleRate));
-            float coef = (targetEnv > currentEnv) ? attackCoef : releaseCoef;
-            st.lpgEnv[ch] = currentEnv + coef * (targetEnv - currentEnv);
+                const float hp = (out - (2.0f * lpgR + lpgG) * st.s1[0][ch] - st.s2[0][ch]) * lpgH;
+                const float bp = lpgG * hp + st.s1[0][ch];
+                const float lp = lpgG * bp + st.s2[0][ch];
+                st.s1[0][ch] = lpgG * hp + bp;
+                st.s2[0][ch] = lpgG * bp + lp;
 
-            float lpgFc = juce::jlimit(20.0f, 15000.0f,
-                20.0f * std::pow(1000.0f, st.lpgEnv[ch]));
-            float lpgWd = juce::MathConstants<float>::pi * lpgFc / (float)st.sampleRate;
-            float lpgG = std::tan(lpgWd);
-            float lpgR = 1.0f / (2.0f * 0.707f);
-            float lpgH = 1.0f / (1.0f + 2.0f * lpgR * lpgG + lpgG * lpgG);
-
-            float hp = (out - (2.0f * lpgR + lpgG) * st.s1[0][ch] - st.s2[0][ch]) * lpgH;
-            float bp = lpgG * hp + st.s1[0][ch];
-            float lp = lpgG * bp + st.s2[0][ch];
-            st.s1[0][ch] = lpgG * hp + bp;
-            st.s2[0][ch] = lpgG * bp + lp;
-            out = lp * (st.lpgEnv[ch] * st.lpgEnv[ch] + 0.001f);
+                const float lpSat = std::tanh(lp * 1.05f) * (1.0f / 1.05f);
+                out = (st.filterType == 1) ? (lpSat * (0.35f + 0.65f * env)) // LP mode
+                                           : (lpSat * vcaGain);              // Both (default, backward compatible)
+            }
         }
-        // ----- Model 22: Modal Resonator -----
+        // ----- Model 22: Modal Resonator (V1.5.9: unity BP + Nyquist fade + stereo spread) -----
         else if (m == 22)
         {
             float modalMix = 0.0f;
             for (int b = 0; b < TptFilterState::numModalBands; ++b)
             {
-                float hp = (out - (2.0f * st.modal_R[b] + st.modal_g[b]) * st.modal_s1[b][ch]
+                const float gain = st.modal_gain[b];
+                if (gain <= 0.0f) continue;
+
+                const float hp = (out - (2.0f * st.modal_R[b] + st.modal_g[b]) * st.modal_s1[b][ch]
                     - st.modal_s2[b][ch]) * st.modal_h[b];
-                float bp = st.modal_g[b] * hp + st.modal_s1[b][ch];
-                float lp = st.modal_g[b] * bp + st.modal_s2[b][ch];
+                const float bp = st.modal_g[b] * hp + st.modal_s1[b][ch];
+                const float lp = st.modal_g[b] * bp + st.modal_s2[b][ch];
                 st.modal_s1[b][ch] = st.modal_g[b] * hp + bp;
                 st.modal_s2[b][ch] = st.modal_g[b] * bp + lp;
-                modalMix += bp * (1.0f / std::sqrt((float)(b + 1)));
+
+                // Odd/even subtle stereo spread (mono sum = exactly 1.0)
+                const float sgn = ((b & 1) == 0) ? 1.0f : -1.0f;
+                const float panGain = (ch == 0) ? (1.0f + sgn * 0.35f) : (1.0f - sgn * 0.35f);
+                modalMix += (2.0f * st.modal_R[b] * bp) * gain * panGain;
             }
-            if (st.filterType == 0) out = modalMix;
+            if (st.filterType == 0)      out = modalMix;
             else if (st.filterType == 1) out = out * 0.5f + modalMix;
             else if (st.filterType == 2) out = out * 0.5f - modalMix;
             else                         out = std::tanh(modalMix * 2.0f);

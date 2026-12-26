@@ -260,7 +260,7 @@ void TptFilter::setModel(int newModel)
 {
     if (state.filterModel == newModel) return;
     state.filterModel = newModel;
-    if (newModel == 6)
+    if (newModel == 6 || newModel == 23)
     {
         state.combDelaySmoothed[0] = 0.0f;
         state.combDelaySmoothed[1] = 0.0f;
@@ -482,7 +482,7 @@ void TptFilter::updateCoefficients()
 
     const int m = state.filterModel;
 
-    if (m == 5 || m == 22)
+    if (m == 5 || m == 21 || m == 22)
         TptFilter_AnalogEmulation::updateCoeffs(state);
     else if (m >= 17 && m <= 20)
         TptFilter_DigitalPrecision::updateCoeffs(state);

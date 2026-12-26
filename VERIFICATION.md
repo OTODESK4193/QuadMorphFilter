@@ -4,6 +4,31 @@ MITOSIS の開発・検証方式に準拠し、実測ログ（`verification/`）
 
 ---
 
+## V1.5.9（2026-12-26、Windows x64 / MSVC 19.51 / Ninja / JUCE 9.0.4）
+
+### 変更対象
+- **Model 21（Vactrol LPG Buchla 292・案 21-C）**: `attackCoef` / `releaseCoef` / `tailReleaseCoef`（3.2× ロングテール）を `updateCoeffs()` へ移動して毎サンプル `exp()` × 2 を排除。状態依存の 2 段階 CdS 光減衰＋開口度連動 Q（`0.55..0.95`）＋マイルド飽和、`lpgEnv` `[0,1]` クランプ、**`Both / LP / VCA` の 3 モード**（既存互換で `type=0` が `Both`）を実装。
+- **Model 22（Modal Resonator・案 22-B）**: `0.38..0.45 * sr` のナイキストフェードアウト（`modal_gain`）で高次モード団子化を解消、全バンド **unity-peak BP (`2R*bp`)**、モノラル互換な奇数/偶数ステレオパン分布（`±0.35`）、仮ラベル `"Type0..3"` を **`"Wet / Add / Sub / Sat"`** へ刷新。
+- **Model 23（Waveguide Mesh・案 23-B）**: ステートレス **3 次 Lagrange FIR 補間**＋ `4 ms` サンプル単位遅延スムージング（`combDelaySmoothed` 排他共用、`setModel(23)` スナップ）＋多段微小デチューン（`±1.4%`）＋励振前 14 kHz 高域吸収（`0.82*scat + 0.18*damp`）。
+- **UI / Visualizer 同期**: `ModelCapabilities.h`（Model 21 `Both/LP/VCA` 解放）、`FilterPanel.cpp`（Model 21/22 Type 名・Model 21/22/23 説明更新）、`FilterVisualizer.cpp`（Model 21 VCA フラット & Q 連動、Model 22 unity BP & ナイキストフェード）。
+
+### 静的スキャン（`Tools/static_scan.py`）
+- `String::formatted.*%s` : **0**
+- `UI non-ASCII literals` : **0**
+
+### ビルド・スモーク検証・デプロイ結果
+- `build.ps1 -SetVersion 1.5.9 -SkipCopy -BuildTests`：**`BUILD_EXIT=0`**（新規 `/W4` 警告 **0**。既存警告のみ）。
+- Standalone 4 秒スモーク起動：**`SMOKE_EXITED_EARLY=False RESPONDING=True`**
+- `dist\latest\Quad-Morph Filter.exe`：`7,888,384 B` / `FileVersion=1.5.9`
+- `dist\latest\Quad-Morph Filter.vst3`：`7,438,848 B` / `FileVersion=1.5.9`
+- `C:\Program Files\Common Files\VST3\Quad-Morph Filter.vst3`：`7,438,848 B` / `FileVersion=1.5.9`（`ROBOCOPY_EXIT=1`）
+
+### 単体テスト（`QuadMorphFilterTests.exe`）— 保留（OS 側ブロック）
+- `M21_LPG_292_V2`、`M22_MODAL_V2`、`M23_WAVEGUIDE_V2` を追加しリンク完了（`7,410,176 B`、全 38 テスト）。
+- V1.5.3〜V1.5.8 と同様に Windows 側で `Access is denied` となるため自動実行はスキップ。
+
+---
+
 ## V1.5.8（2026-12-26、Windows x64 / MSVC 19.51 / Ninja / JUCE 9.0.4）
 
 ### 変更対象

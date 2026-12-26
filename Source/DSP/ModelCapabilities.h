@@ -27,8 +27,7 @@ static inline std::tuple<int, bool, bool, bool, bool> getModelCaps(int m)
     case 3:  return { 1, true,  true,  true,  true };  // SEM: 12/24dB (実機は2-pole固定; 24dBはダブルSEM拡張)
     case 5:  return { 0, true,  true,  true,  true };  // Formant (Vowel): Type = VTL (Female/Male/Child/Monster)
     case 10: return { 3, true,  true,  true,  true };  // FDN Reverb: Slope=Room/Hall/Cave/Plate, Type=Dark/Mid/Air/Open
-    case 21: return { 2, true,  false, false, false }; // Vactrol LPG: LP, Slope=Attackタイム(Fast/Med/Slow)
-                                                        //   Cutoff=CV(開口量) / Res=Decayタイム
+    case 21: return { 2, true,  true,  true,  false }; // Vactrol LPG: Type=Both/LP/VCA, Slope=Attack(Fast/Med/Slow)
     case 22: return { 2, true,  true,  true,  true };  // Modal Resonator: Slope=Q(Low/Mid/High)
                                                         //   Cutoff=基音 / Res=非調波性(Inharmonicity)
     case 24: return { 0, true,  true,  false, false }; // Bode: Up(LP=上側帯域) / Down(BP=下側帯域) の2択のみ

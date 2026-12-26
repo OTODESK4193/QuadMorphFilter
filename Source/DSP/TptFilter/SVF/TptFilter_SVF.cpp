@@ -425,61 +425,64 @@ namespace TptFilter_SVF
                 out = blocked;
             }
         }
-        // ----- Model 23: Waveguide Mesh (多段反射) -----
-        // アーキテクチャ: 反射ループ × N 段カスケード (N = currentStages = 1/2/4/8)
-        //   各段が独立した遅延ライン + SVF スキャッタリング + tanh 励振を持ち、
-        //   前段出力が次段の励振として使われる。
-        //
-        // 遅延バッファ: combBuffer[stage][ch] を流用
-        //   (Model 6 Comb Filter と Model 23 は排他使用のため安全)
-        //   同様に combWriteIdx / comb_ap_state も流用。
-        //
-        // Type 選択:
-        //   Type 0 (Wet):  scattered のみ (waveguide 共鳴音だけ取り出す)
-        //   Type 1 (Mix):  dry 50% + scattered 50% (励振音と共鳴音のブレンド)
-        //
-        // Cutoff → 遅延長 = SR / Cutoff → 共鳴ピッチ ("Tune")
-        // Res    → フィードバック係数 → 音の持続時間 ("Decay")
+        // ----- Model 23: Waveguide Mesh (V1.5.9: cubic Lagrange FIR + stage detune + HF damp) -----
         else if (m == 23)
         {
-            const float delaySamples = (float)st.sampleRate
-                / juce::jlimit(20.0f, 20000.0f, st.smoothedDigitalCutoff);
-            // Model 6 と同様、バッファ長を超えないようクランプする
-            const int   dInt  = juce::jmin((int)delaySamples,
-                                           TptFilterState::kCombBufMask - 1);
-            const float dFrac = delaySamples - (float)dInt;
-            const float eta   = (1.0f - dFrac) / (1.0f + dFrac);
-            const float fb    = juce::jmap(st.currentResVal, 0.1f, 10.0f, 0.0f, 0.99f);
+            const float sr = static_cast<float>(st.sampleRate);
+            const float maxDelay = static_cast<float>(TptFilterState::kCombBufMask - 3);
+            const float targetDelay = juce::jlimit(2.0f, maxDelay,
+                sr / juce::jlimit(20.0f, 20000.0f, st.smoothedDigitalCutoff));
+            if (st.combDelaySmoothed[ch] <= 0.0f)
+                st.combDelaySmoothed[ch] = targetDelay;
+            else
+                st.combDelaySmoothed[ch] += st.combDelayCoef * (targetDelay - st.combDelaySmoothed[ch]);
+
+            const float baseDelay = juce::jlimit(2.0f, maxDelay, st.combDelaySmoothed[ch]);
+            const float fb = juce::jmap(juce::jlimit(0.1f, 10.0f, st.currentResVal), 0.1f, 10.0f, 0.0f, 0.99f);
+            const float dampAlpha = st.combDampMetalAlpha;
+            const float dampOneMinus = 1.0f - dampAlpha;
+
+            static constexpr float kWgStageDetune[8] = {
+                1.000f, 1.011f, 0.991f, 1.017f, 0.986f, 1.007f, 0.995f, 1.014f
+            };
 
             for (int stage = 0; stage < st.currentStages; ++stage)
             {
-                // ── 遅延ライン読み出し（1次 allpass 補間）──
-                const int r1 = (st.combWriteIdx[stage][ch] - dInt)
-                               & TptFilterState::kCombBufMask;
-                const int r2 = (r1 - 1) & TptFilterState::kCombBufMask;
-                float wgDelayed = st.combBuffer[stage][ch][r2]
-                    + eta * (st.combBuffer[stage][ch][r1] - st.comb_ap_state[stage][ch]);
-                st.comb_ap_state[stage][ch] = wgDelayed;
+                const float delaySamples = juce::jlimit(2.0f, maxDelay, baseDelay * kWgStageDetune[stage & 7]);
+                const int dInt = juce::jlimit(2, TptFilterState::kCombBufMask - 3,
+                    static_cast<int>(std::floor(delaySamples)));
+                const float mu = delaySamples - static_cast<float>(dInt);
 
-                // ── SVF スキャッタリング (波の反射シミュレーション) ──
-                float hp = (wgDelayed - (2.0f * st.R + st.g) * st.s1[stage][ch]
+                const float c_m1 = -mu * (mu - 1.0f) * (mu - 2.0f) * (1.0f / 6.0f);
+                const float c_0  =  (mu + 1.0f) * (mu - 1.0f) * (mu - 2.0f) * 0.5f;
+                const float c_1  = -(mu + 1.0f) * mu * (mu - 2.0f) * 0.5f;
+                const float c_2  =  (mu + 1.0f) * mu * (mu - 1.0f) * (1.0f / 6.0f);
+
+                const int w = st.combWriteIdx[stage][ch];
+                const auto& buf = st.combBuffer[stage][ch];
+                const float wgDelayed = c_m1 * buf[(w - (dInt - 1)) & TptFilterState::kCombBufMask]
+                                      + c_0  * buf[(w - dInt)       & TptFilterState::kCombBufMask]
+                                      + c_1  * buf[(w - (dInt + 1)) & TptFilterState::kCombBufMask]
+                                      + c_2  * buf[(w - (dInt + 2)) & TptFilterState::kCombBufMask];
+
+                // SVF scattering
+                const float hp = (wgDelayed - (2.0f * st.R + st.g) * st.s1[stage][ch]
                     - st.s2[stage][ch]) * st.h;
-                float bp = st.g * hp + st.s1[stage][ch];
-                float scattered = st.g * bp + st.s2[stage][ch];
+                const float bp = st.g * hp + st.s1[stage][ch];
+                const float scattered = st.g * bp + st.s2[stage][ch];
                 st.s1[stage][ch] = st.g * hp + bp;
                 st.s2[stage][ch] = st.g * bp + scattered;
 
-                // ── 励振 + tanh 非線形サチュレーション → 遅延ラインへ書き込み ──
-                const float excitation = out + scattered * fb;
-                st.combBuffer[stage][ch][st.combWriteIdx[stage][ch]] = std::tanh(excitation);
-                st.combWriteIdx[stage][ch] =
-                    (st.combWriteIdx[stage][ch] + 1) & TptFilterState::kCombBufMask;
+                // Subtle HF absorption prevents harsh buildup at long Decay
+                st.combDampState[stage][ch] += dampOneMinus * (scattered - st.combDampState[stage][ch]);
+                const float dampedScat = 0.82f * scattered + 0.18f * st.combDampState[stage][ch];
 
-                // ── Type 選択 ──
-                if (st.filterType == 0)
-                    out = scattered;                        // Wet: 共鳴音のみ
-                else
-                    out = out * 0.5f + scattered * 0.5f;   // Mix: 励振+共鳴ブレンド
+                const float excitation = out + dampedScat * fb;
+                st.combBuffer[stage][ch][w] = std::tanh(excitation);
+                st.combWriteIdx[stage][ch] = (w + 1) & TptFilterState::kCombBufMask;
+
+                if (st.filterType == 0) out = scattered;
+                else                    out = out * 0.5f + scattered * 0.5f;
             }
         }
 

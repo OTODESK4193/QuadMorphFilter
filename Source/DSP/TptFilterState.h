@@ -189,14 +189,19 @@ struct TptFilterState
     float dp_s1[8][2] = {};
     float dp_s2[8][2] = {};
 
-    // ===== Vactrol LPG =====
+    // ===== Vactrol LPG (Model 21 V1.5.9: Buchla 292 nonlinear CdS decay) =====
     float lpgEnv[2] = {};
+    float lpgTargetEnv = 0.5f;
+    float lpgAttackCoef = 0.01f;
+    float lpgReleaseCoef = 0.001f;
+    float lpgTailReleaseCoef = 0.0003f;
 
-    // ===== Modal Resonator =====
+    // ===== Modal Resonator (Model 22 V1.5.9: Nyquist fade + unity BP) =====
     static constexpr int numModalBands = 8;
     float modal_g[numModalBands] = {};
     float modal_R[numModalBands] = {};
     float modal_h[numModalBands] = {};
+    float modal_gain[numModalBands] = {};
     float modal_s1[numModalBands][2] = {};
     float modal_s2[numModalBands][2] = {};
 

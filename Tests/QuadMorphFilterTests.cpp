@@ -1969,6 +1969,109 @@ int main(int argc, char* argv[])
     }
 
     // ------------------------------------------------------------------------
+    // M21: Buchla 292 Vactrol LPG V2 (Both/LP/VCA + nonlinear CdS decay)
+    // ------------------------------------------------------------------------
+    {
+        auto runM21 = [](int type, float fc, float res)
+        {
+            auto fp = std::make_unique<TptFilter>();
+            TptFilter& f = *fp;
+            f.prepare(48000.0, 128, 2);
+            f.setOsMode(0);
+            f.setModel(21);
+            f.setType(type);
+            f.setSlope(0);
+            f.setCutoff(fc);
+            f.setResonance(res);
+            juce::AudioBuffer<float> buf(2, 4096);
+            for (int i = 0; i < 4096; ++i)
+            {
+                const float s = static_cast<float>(0.3 * std::sin(2.0 * kPi * 1000.0 * i / 48000.0));
+                buf.setSample(0, i, s);
+                buf.setSample(1, i, s);
+            }
+            processInBlocks(f, buf, 128);
+            return buf;
+        };
+        auto both = runM21(0, 2000.0f, 3.0f);
+        auto lp   = runM21(1, 2000.0f, 3.0f);
+        auto vca  = runM21(2, 2000.0f, 3.0f);
+        const bool ok = bufferAllFinite(both) && bufferAllFinite(lp) && bufferAllFinite(vca);
+        failures += reportResult("M21_LPG_292_V2", ok, ok ? "Both/LP/VCA finite" : "nan");
+    }
+
+    // ------------------------------------------------------------------------
+    // M22: Modal Resonator V2 (unity BP + Nyquist fade + stereo spread)
+    // ------------------------------------------------------------------------
+    {
+        auto runM22 = [](int slope, float fc, float res)
+        {
+            auto fp = std::make_unique<TptFilter>();
+            TptFilter& f = *fp;
+            f.prepare(48000.0, 128, 2);
+            f.setOsMode(0);
+            f.setModel(22);
+            f.setType(0);
+            f.setSlope(slope);
+            f.setCutoff(fc);
+            f.setResonance(res);
+            juce::AudioBuffer<float> warm(2, 128 * 30);
+            warm.clear();
+            processInBlocks(f, warm, 128);
+            juce::AudioBuffer<float> buf(2, 4096);
+            buf.clear();
+            buf.setSample(0, 0, 0.8f);
+            buf.setSample(1, 0, 0.8f);
+            processInBlocks(f, buf, 128);
+            return buf;
+        };
+        auto hiQ = runM22(2, 8000.0f, 9.0f); // upper modes exceed Nyquist -> must fade cleanly
+        double lrDiff = 0.0;
+        for (int i = 0; i < 4096; ++i)
+            lrDiff = std::max(lrDiff, static_cast<double>(std::abs(hiQ.getSample(0, i) - hiQ.getSample(1, i))));
+        failures += reportResult("M22_MODAL_V2", bufferAllFinite(hiQ) && lrDiff > 0.01,
+                                 "stereoLrDiff=" + std::to_string(lrDiff));
+    }
+
+    // ------------------------------------------------------------------------
+    // M23: Waveguide Mesh V2 (cubic Lagrange FIR + detuned multistage)
+    // ------------------------------------------------------------------------
+    {
+        auto fp = std::make_unique<TptFilter>();
+        TptFilter& f = *fp;
+        f.prepare(48000.0, 128, 2);
+        f.setOsMode(0);
+        f.setModel(23);
+        f.setType(0);
+        f.setSlope(2); // 4x detuned mesh
+        f.setResonance(7.0f);
+        juce::AudioBuffer<float> blk(2, 128);
+        bool allFin = true;
+        double maxJump = 0.0;
+        float prev = 0.0f;
+        for (int b = 0; b < 48; ++b)
+        {
+            f.setCutoff(300.0f + 900.0f * (static_cast<float>(b) / 47.0f));
+            for (int i = 0; i < 128; ++i)
+            {
+                const float s = static_cast<float>(0.25 * std::sin(2.0 * kPi * 220.0 * (b * 128 + i) / 48000.0));
+                blk.setSample(0, i, s);
+                blk.setSample(1, i, s);
+            }
+            f.process(blk);
+            if (!bufferAllFinite(blk)) allFin = false;
+            for (int i = 0; i < 128; ++i)
+            {
+                const float c = blk.getSample(0, i);
+                maxJump = std::max(maxJump, static_cast<double>(std::abs(c - prev)));
+                prev = c;
+            }
+        }
+        failures += reportResult("M23_WAVEGUIDE_V2", allFin && maxJump < 1.0,
+                                 "sweepMaxJump=" + std::to_string(maxJump));
+    }
+
+    // ------------------------------------------------------------------------
     // V1: Full 28-model Visualizer audit + 0 dB C1 continuity
     // ------------------------------------------------------------------------
     {
