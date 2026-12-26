@@ -484,23 +484,23 @@ float FilterVisualizer::magnitudeFor(float freq, const Snapshot& sn)
     {
         const int order = (slopeIdx == 0) ? 2 : (slopeIdx == 1) ? 4 : (slopeIdx == 2) ? 8 : 16;
         const int sections = order / 2;
-        const float rippleDb = juce::jmap(juce::jlimit(0.1f, 10.0f, res), 0.1f, 10.0f, 0.1f, 3.0f);
+        const float rClamped = juce::jlimit(0.1f, 10.0f, res);
+        const float rippleDb = juce::jmap(rClamped, 0.1f, 10.0f, 0.1f, 3.0f);
         const float eps = std::sqrt(std::pow(10.0f, rippleDb / 10.0f) - 1.0f);
-
-        const float xi_ell = juce::jmap(juce::jlimit(0.1f, 10.0f, res), 0.1f, 10.0f, 0.3f, 0.9f);
-        const float fz_ell = std::min(freqLimit / xi_ell, 20000.0f);
+        const float xi_ell = juce::jmap(rClamped, 0.1f, 10.0f, 0.35f, 0.90f);
 
         float mag_total = 1.0f;
         for (int k = 0; k < sections; ++k)
         {
-            const float theta = juce::MathConstants<float>::pi * (2.0f * (float)k + 1.0f) / (2.0f * (float)order);
+            const int pIdx = (sections - 1) - k;
+            const float theta = juce::MathConstants<float>::pi * (2.0f * (float)pIdx + 1.0f) / (2.0f * (float)order);
             float stage_q = 0.707f;
             float freqScale = 1.0f;
 
             if (modelIdx == 17)
             {
                 const float qButter = 1.0f / (2.0f * std::sin(theta));
-                const float qBoost = juce::jmap(juce::jlimit(0.1f, 10.0f, res), 0.1f, 10.0f, 1.0f, 2.2f);
+                const float qBoost = juce::jmap(rClamped, 0.1f, 10.0f, 1.0f, 2.2f);
                 stage_q = std::clamp(qButter * qBoost, 0.5f, 12.0f);
             }
             else if (modelIdx == 18)
@@ -510,14 +510,16 @@ float FilterVisualizer::magnitudeFor(float freq, const Snapshot& sn)
                 const float ip = std::cosh(a) * std::cos(theta);
                 const float wn2 = rp * rp + ip * ip;
                 freqScale = std::sqrt(wn2);
-                stage_q = std::sqrt(wn2) / (-2.0f * rp);
+                stage_q = std::clamp(freqScale / (-2.0f * rp), 0.5f, 18.0f);
             }
             else if (modelIdx == 19)
             {
-                const float besselFactor = juce::jmap(juce::jlimit(0.1f, 10.0f, res), 0.1f, 10.0f, 0.577f, 1.0f);
-                stage_q = 1.0f / (2.0f * std::sin(theta)) * besselFactor;
-                const float besselNorm = (besselFactor - 0.577f) / (1.0f - 0.577f);
-                freqScale = 1.0f + (float)order * 0.1f * (1.0f - besselNorm);
+                float bw = 1.0f, bq = 0.577350f;
+                BesselTable::get(order, k, bw, bq);
+                const float qButter = 1.0f / (2.0f * std::sin(theta));
+                const float morph = juce::jmap(rClamped, 0.1f, 10.0f, 0.0f, 1.0f);
+                freqScale = bw * (1.0f - morph) + morph;
+                stage_q = std::clamp(bq * (1.0f - morph) + qButter * morph, 0.5f, 12.0f);
             }
             else if (modelIdx == 20)
             {
@@ -526,7 +528,7 @@ float FilterVisualizer::magnitudeFor(float freq, const Snapshot& sn)
                 const float ip = std::cosh(a) * std::cos(theta);
                 const float wn2 = rp * rp + ip * ip;
                 freqScale = std::sqrt(wn2);
-                stage_q = std::sqrt(wn2) / (-2.0f * rp) * 1.2f;
+                stage_q = std::clamp((freqScale / (-2.0f * rp)) * 1.15f, 0.5f, 18.0f);
             }
 
             const float fp_k = juce::jlimit(20.0f, 20000.0f, freqLimit * freqScale);
@@ -538,22 +540,31 @@ float FilterVisualizer::magnitudeFor(float freq, const Snapshot& sn)
 
             if (modelIdx == 20)
             {
-                const float alpha = fp_k / juce::jlimit(fp_k + 1.0f, 20000.0f, fz_ell);
-                const float a2 = alpha * alpha;
-                if (t == 0)      m = std::abs(1.0f - a2 * sw2) / den;
-                else if (t == 1) m = sw / den;
-                else if (t == 2) m = std::abs(sw2 - a2) / den;
-                else             m = std::abs(1.0f - sw2) / den;
-            }
-            else if (modelIdx == 17)
-            {
-                if (t == 1)      m *= (sw * sd); // unity-peak BP (2*R*bp)
-                else if (t == 2) m *= sw2;
-                else if (t == 3) m *= std::abs(1.0f - sw2);
+                const float cosTh = std::max(0.08f, std::cos(theta));
+                if (t == 2)
+                {
+                    const float fz = juce::jlimit(20.0f, 20000.0f, freqLimit * xi_ell * cosTh);
+                    const float a = fz / fp_k;
+                    m = std::abs(sw2 - a * a) / den;
+                }
+                else if (t == 1)
+                {
+                    m = (sw * sd) / den;
+                }
+                else if (t == 3)
+                {
+                    m = std::abs(1.0f - sw2) / den;
+                }
+                else
+                {
+                    const float fz = juce::jlimit(20.0f, 20000.0f, freqLimit / (xi_ell * cosTh));
+                    const float a = fp_k / fz;
+                    m = std::abs(1.0f - a * a * sw2) / den;
+                }
             }
             else
             {
-                if (t == 1) m *= sw;
+                if (t == 1)      m *= (sw * sd); // unity-peak BP (M17..19)
                 else if (t == 2) m *= sw2;
                 else if (t == 3) m *= std::abs(1.0f - sw2);
             }

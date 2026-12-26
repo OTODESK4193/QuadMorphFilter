@@ -291,7 +291,8 @@ void TptFilter::setType(int newType)
 {
     if (state.filterType != newType
         && (state.filterModel == 5 || state.filterModel == 8
-            || state.filterModel == 11 || state.filterModel == 17))
+            || state.filterModel == 11 || state.filterModel == 17
+            || state.filterModel == 20))
         lastCutoff = -1.0f;
     state.filterType = newType;
 }

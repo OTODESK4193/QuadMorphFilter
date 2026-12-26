@@ -1918,6 +1918,57 @@ int main(int argc, char* argv[])
     }
 
     // ------------------------------------------------------------------------
+    // M18 / M19 / M20: Chebyshev (Q cap), Bessel (exact poles), Elliptic (multi-zero)
+    // ------------------------------------------------------------------------
+    {
+        auto runDP = [](int model, int type, int slope, float fc, float res, double freq)
+        {
+            auto fp = std::make_unique<TptFilter>();
+            TptFilter& f = *fp;
+            f.prepare(48000.0, 128, 2);
+            f.setOsMode(0);
+            f.setModel(model);
+            f.setType(type);
+            f.setSlope(slope);
+            f.setCutoff(fc);
+            f.setResonance(res);
+            juce::AudioBuffer<float> warm(2, 128 * 40);
+            warm.clear();
+            processInBlocks(f, warm, 128);
+            juce::AudioBuffer<float> buf(2, 4096);
+            for (int i = 0; i < 4096; ++i)
+            {
+                const float s = static_cast<float>(0.25 * std::sin(2.0 * kPi * freq * i / 48000.0));
+                buf.setSample(0, i, s);
+                buf.setSample(1, i, s);
+            }
+            processInBlocks(f, buf, 128);
+            return buf;
+        };
+
+        auto m18bp = runDP(18, 1, 3, 1000.0f, 10.0f, 1000.0);
+        auto m19lp = runDP(19, 0, 3, 1000.0f, 0.1f, 1000.0); // exact -3 dB at fc!
+        auto m20lpStop = runDP(20, 0, 2, 1000.0f, 9.0f, 2500.0);
+        auto m20hpStop = runDP(20, 2, 2, 2000.0f, 9.0f, 800.0);
+
+        const double m19GainDb = 20.0 * std::log10(
+            std::max(1e-9, dftAmp(m19lp.getReadPointer(0), 1024, 2560, 1000.0, 48000.0)) / 0.25);
+        const double m20LpStopDb = 20.0 * std::log10(
+            std::max(1e-9, dftAmp(m20lpStop.getReadPointer(0), 1024, 2560, 2500.0, 48000.0)) / 0.25);
+        const double m20HpStopDb = 20.0 * std::log10(
+            std::max(1e-9, dftAmp(m20hpStop.getReadPointer(0), 1024, 2560, 800.0, 48000.0)) / 0.25);
+
+        failures += reportResult("M18_CHEBYSHEV_V2", bufferAllFinite(m18bp) && calcPeak(m18bp) < 10.0,
+                                 "bp16Pk=" + std::to_string(calcPeak(m18bp)));
+        failures += reportResult("M19_BESSEL_EXACT_V2", bufferAllFinite(m19lp) && std::abs(m19GainDb - (-3.01)) < 1.5,
+                                 "fc1kGain=" + std::to_string(m19GainDb) + "dB");
+        failures += reportResult("M20_ELLIPTIC_MULTIZERO_V2",
+                                 bufferAllFinite(m20lpStop) && bufferAllFinite(m20hpStop)
+                                 && m20LpStopDb < -30.0 && m20HpStopDb < -30.0,
+                                 "lpStop2.5k=" + std::to_string(m20LpStopDb) + "dB hpStop800=" + std::to_string(m20HpStopDb) + "dB");
+    }
+
+    // ------------------------------------------------------------------------
     // V1: Full 28-model Visualizer audit + 0 dB C1 continuity
     // ------------------------------------------------------------------------
     {

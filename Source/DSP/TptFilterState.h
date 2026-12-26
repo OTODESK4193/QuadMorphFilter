@@ -23,6 +23,37 @@ struct BiquadCoeffs
     float nyqMatch = 0.0f;
 };
 
+// Exact -3 dB normalized Bessel-Thomson poles (ascending Q order) for orders 2/4/8/16.
+// Shared between TptFilter_DigitalPrecision and FilterVisualizer (single source of truth).
+struct BesselTable
+{
+    static constexpr float w2[1] = { 1.272020f };
+    static constexpr float q2[1] = { 0.577350f };
+
+    static constexpr float w4[2] = { 1.430172f, 1.603358f };
+    static constexpr float q4[2] = { 0.521935f, 0.805538f };
+
+    static constexpr float w8[4] = { 1.778466f, 1.832093f, 1.953196f, 2.188726f };
+    static constexpr float q8[4] = { 0.505991f, 0.559609f, 0.710852f, 1.225669f };
+
+    static constexpr float w16[8] = {
+        2.375823f, 2.394277f, 2.432277f, 2.492255f,
+        2.578629f, 2.699350f, 2.870161f, 3.131492f
+    };
+    static constexpr float q16[8] = {
+        0.501578f, 0.514571f, 0.542678f, 0.591145f,
+        0.671382f, 0.810410f, 1.089064f, 1.929272f
+    };
+
+    static inline void get(int order, int k, float& outW, float& outQ) noexcept
+    {
+        if (order <= 2)       { outW = w2[0];  outQ = q2[0]; }
+        else if (order <= 4)  { outW = w4[k];  outQ = q4[k]; }
+        else if (order <= 8)  { outW = w8[k];  outQ = q8[k]; }
+        else                  { outW = w16[k]; outQ = q16[k]; }
+    }
+};
+
 struct TptFilterState
 {
     // ===== コンテキスト (TptFilter が dispatch 前に設定) =====

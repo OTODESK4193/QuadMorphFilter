@@ -12,92 +12,74 @@ namespace TptFilter_DigitalPrecision
     void updateCoeffs(TptFilterState& st)
     {
         const float fc  = st.smoothedDigitalCutoff;
-        const float res = st.currentResVal;
-        const float maxSafeFreq = (float)st.sampleRate * 0.45f;
+        const float res = juce::jlimit(0.1f, 10.0f, st.currentResVal);
+        const float sr  = static_cast<float>(st.sampleRate);
+        const float maxSafeFreq = sr * 0.45f;
         const float pi  = juce::MathConstants<float>::pi;
 
-        // Chebyshev / Elliptic 共通リップル計算
-        float rippleDb = juce::jmap(res, 0.1f, 10.0f, 0.1f, 3.0f);
-        float eps      = std::sqrt(std::pow(10.0f, rippleDb / 10.0f) - 1.0f);
+        const float rippleDb = juce::jmap(res, 0.1f, 10.0f, 0.1f, 3.0f);
+        const float eps      = std::sqrt(std::pow(10.0f, rippleDb / 10.0f) - 1.0f);
+        const float xiEll    = juce::jmap(res, 0.1f, 10.0f, 0.35f, 0.90f);
+        const int   stages   = juce::jlimit(1, static_cast<int>(st.dpCoeffs.size()), st.currentStages);
+        const int   order    = juce::jmax(2, st.filterOrder);
+        const int   m        = st.filterModel;
 
-        // ── Model 20 (Elliptic): 全セクション共通の伝達零点係数を事前計算 ──
-        // Reso → selectivity ξ: 低=ノッチが遠い(Wide), 高=ノッチが近い(Steep)
-        // fz = fc / ξ  (fc より上、カットオフ直後〜遠く)
-        // gz = tan(π * fz / fs)  → alpha = gp_k / gz (各セクション独立)
-        float gz_elliptic = 1.0f;
-        if (st.filterModel == 20)
+        for (int k = 0; k < stages; ++k)
         {
-            float xi = juce::jmap(res, 0.1f, 10.0f, 0.3f, 0.9f);
-            float fz = std::clamp(fc / xi, 20.0f, maxSafeFreq);
-            gz_elliptic = std::tan(pi * fz / (float)st.sampleRate);
-        }
+            // Ascending Q ordering (pIdx = stages-1..0): lowest-Q first prevents internal peaks
+            const int pIdx = (stages - 1) - k;
+            const float theta = pi * (2.0f * static_cast<float>(pIdx) + 1.0f) / (2.0f * static_cast<float>(order));
 
-        for (int k = 0; k < st.currentStages; ++k)
-        {
-            float q          = 0.707f;
-            float freqScale  = 1.0f;
-            const int m      = st.filterModel;
+            float q         = 0.707f;
+            float freqScale = 1.0f;
 
             if (m == 17)
             {
                 // Butterworth (V1.5.7): gentle musical qBoost (1.0..2.2) with safe cap at Q=12
-                float theta   = pi * (2.0f * k + 1.0f) / (2.0f * st.filterOrder);
-                float qButter = 1.0f / (2.0f * std::sin(theta));
-                float qBoost  = juce::jmap(juce::jlimit(0.1f, 10.0f, res), 0.1f, 10.0f, 1.0f, 2.2f);
+                const float qButter = 1.0f / (2.0f * std::sin(theta));
+                const float qBoost  = juce::jmap(res, 0.1f, 10.0f, 1.0f, 2.2f);
                 q = std::clamp(qButter * qBoost, 0.5f, 12.0f);
             }
             else if (m == 18)
             {
-                // ── Chebyshev Type I: Reso → リップル量（Ripple）── 変更なし
-                float theta    = pi * (2.0f * k + 1.0f) / (2.0f * st.filterOrder);
-                float a        = (1.0f / st.filterOrder) * std::asinh(1.0f / eps);
-                float real_p   = -std::sinh(a) * std::sin(theta);
-                float imag_p   =  std::cosh(a) * std::cos(theta);
-                float wn2      = real_p * real_p + imag_p * imag_p;
-                freqScale      = std::sqrt(wn2);
-                q              = std::max(0.5f, std::sqrt(wn2) / (-2.0f * real_p));
+                // Chebyshev Type I (V1.5.8): ascending Q + safe cap Q <= 18
+                const float a      = (1.0f / static_cast<float>(order)) * std::asinh(1.0f / eps);
+                const float real_p = -std::sinh(a) * std::sin(theta);
+                const float imag_p =  std::cosh(a) * std::cos(theta);
+                const float wn2    = real_p * real_p + imag_p * imag_p;
+                freqScale          = std::sqrt(wn2);
+                q                  = std::clamp(freqScale / (-2.0f * real_p), 0.5f, 18.0f);
             }
             else if (m == 19)
             {
-                // ── Bessel: Reso → Bessel 近似係数（Phase）──
-                // 0.577(純粋 Bessel: 最大位相線形)→ 1.0(通常 SVF: より急峻)
-                // freqScale も位相線形度に応じて補正
-                float theta       = pi * (2.0f * k + 1.0f) / (2.0f * st.filterOrder);
-                float besselFactor = juce::jmap(res, 0.1f, 10.0f, 0.577f, 1.0f);
-                q = std::max(0.5f, (1.0f / (2.0f * std::sin(theta))) * besselFactor);
-                // besselNorm=0(純粋Bessel) → freqScale=1+order*0.1 (補正フル)
-                // besselNorm=1(SVF的)     → freqScale=1.0 (補正なし)
-                float besselNorm  = (besselFactor - 0.577f) / (1.0f - 0.577f);
-                freqScale         = 1.0f + (float)st.filterOrder * 0.1f * (1.0f - besselNorm);
+                // Bessel-Thomson (V1.5.8): exact -3 dB normalized poles morphed toward Butterworth
+                float bw = 1.0f, bq = 0.577350f;
+                BesselTable::get(order, k, bw, bq);
+                const float qButter = 1.0f / (2.0f * std::sin(theta));
+                const float morph   = juce::jmap(res, 0.1f, 10.0f, 0.0f, 1.0f);
+                freqScale = bw * (1.0f - morph) + morph;
+                q         = std::clamp(bq * (1.0f - morph) + qButter * morph, 0.5f, 12.0f);
             }
             else if (m == 20)
             {
-                // ── Elliptic: Chebyshev 極 + 伝達零点（Stopband）──
-                // 極: Chebyshev Type I と同一（eps係数は0.5倍でより控えめなリップル）
-                float theta    = pi * (2.0f * k + 1.0f) / (2.0f * st.filterOrder);
-                float a        = (1.0f / st.filterOrder) * std::asinh(1.0f / (eps * 0.5f));
-                float real_p   = -std::sinh(a) * std::sin(theta);
-                float imag_p   =  std::cosh(a) * std::cos(theta);
-                float wn2      = real_p * real_p + imag_p * imag_p;
-                freqScale      = std::sqrt(wn2);
-                q              = std::max(0.5f, std::sqrt(wn2) / (-2.0f * real_p) * 1.2f);
+                // Elliptic / Cauer (V1.5.8): Chebyshev poles paired with distributed stopband zeros
+                const float a      = (1.0f / static_cast<float>(order)) * std::asinh(1.0f / (eps * 0.5f));
+                const float real_p = -std::sinh(a) * std::sin(theta);
+                const float imag_p =  std::cosh(a) * std::cos(theta);
+                const float wn2    = real_p * real_p + imag_p * imag_p;
+                freqScale          = std::sqrt(wn2);
+                q                  = std::clamp((freqScale / (-2.0f * real_p)) * 1.15f, 0.5f, 18.0f);
             }
 
-            float sectionFreq = std::clamp(fc * freqScale, 20.0f, maxSafeFreq);
-            float sectionWd   = pi * sectionFreq / (float)st.sampleRate;
-
-            if (k >= (int)st.dpCoeffs.size())
-            {
-                jassertfalse;
-                break;
-            }
+            const float sectionFreq = std::clamp(fc * freqScale, 20.0f, maxSafeFreq);
+            const float sectionWd   = pi * sectionFreq / sr;
 
             st.dpCoeffs[k].g = std::tan(sectionWd);
             const float baseR = 1.0f / (2.0f * q);
-            if (st.filterModel == 17 && st.filterType == 0)
+            if (m == 17 && st.filterType == 0)
             {
                 // Vicanek-TPT matched LP correction eliminates BLT Nyquist cramping
-                const float wNyq = (static_cast<float>(st.sampleRate) * 0.5f) / sectionFreq;
+                const float wNyq = (sr * 0.5f) / sectionFreq;
                 const float d1 = 1.0f - wNyq * wNyq;
                 const float d2 = wNyq / q;
                 const float aNyq = 1.0f / std::sqrt(d1 * d1 + d2 * d2);
@@ -112,12 +94,27 @@ namespace TptFilter_DigitalPrecision
             st.dpCoeffs[k].h = 1.0f / (1.0f + 2.0f * st.dpCoeffs[k].R * st.dpCoeffs[k].g
                               + st.dpCoeffs[k].g * st.dpCoeffs[k].g);
 
-            // Elliptic: alpha = gp/gz → 零点 fz で完全ノッチ
-            // 他モデル: alpha=1.0（効果なし）
-            if (st.filterModel == 20)
-                st.dpCoeffs[k].alpha = st.dpCoeffs[k].g / gz_elliptic;
+            if (m == 20)
+            {
+                // Distributed Chebyshev/Cauer stopband zero paired closest-zero -> highest-Q pole
+                const float cosTh = std::max(0.08f, std::cos(theta));
+                if (st.filterType == 2) // HP: zero mirrored below fc (a = gz / gp < 1)
+                {
+                    const float fz = std::clamp(fc * xiEll * cosTh, 20.0f, maxSafeFreq);
+                    const float gz = std::tan(pi * fz / sr);
+                    st.dpCoeffs[k].alpha = gz / std::max(1.0e-6f, st.dpCoeffs[k].g);
+                }
+                else // LP: zero above fc (a = gp / gz < 1)
+                {
+                    const float fz = std::clamp(fc / (xiEll * cosTh), 20.0f, maxSafeFreq);
+                    const float gz = std::tan(pi * fz / sr);
+                    st.dpCoeffs[k].alpha = st.dpCoeffs[k].g / std::max(1.0e-6f, gz);
+                }
+            }
             else
+            {
                 st.dpCoeffs[k].alpha = 1.0f;
+            }
         }
     }
 
@@ -133,39 +130,33 @@ namespace TptFilter_DigitalPrecision
             const float cur_R = st.dpCoeffs[stage].R;
             const float cur_h = st.dpCoeffs[stage].h;
 
-            float hp = (out - (2.0f * cur_R + cur_g) * st.dp_s1[stage][ch]
+            const float hp = (out - (2.0f * cur_R + cur_g) * st.dp_s1[stage][ch]
                 - st.dp_s2[stage][ch]) * cur_h;
-            float bp = cur_g * hp + st.dp_s1[stage][ch];
-            float lp = cur_g * bp + st.dp_s2[stage][ch];
+            const float bp = cur_g * hp + st.dp_s1[stage][ch];
+            const float lp = cur_g * bp + st.dp_s2[stage][ch];
             st.dp_s1[stage][ch] = cur_g * hp + bp;
             st.dp_s2[stage][ch] = cur_g * bp + lp;
 
             if (st.filterModel == 20)
             {
-                // ── Elliptic 出力: 伝達零点 alpha を使用 ──
-                // alpha = gp/gz (updateCoeffs で計算済み)
-                // LP: lp + α²·hp → ストップバンドに零点 fz=fp/α
-                // HP: hp + α²·lp → ストップバンドに零点 fz=fp·α (< fp)
-                // BP: 標準 BP
-                // Notch: lp + hp（極周波数でノッチ）
                 const float a  = st.dpCoeffs[stage].alpha;
                 const float a2 = a * a;
-                if      (st.filterType == 0) out = lp + a2 * hp;   // LP Elliptic
-                else if (st.filterType == 1) out = bp;              // BP
-                else if (st.filterType == 2) out = hp + a2 * lp;   // HP Elliptic
-                else                         out = lp + hp;         // Notch
+                if      (st.filterType == 0) out = lp + a2 * hp;
+                else if (st.filterType == 1) out = 2.0f * cur_R * bp; // Unity-peak BP
+                else if (st.filterType == 2) out = hp + a2 * lp;
+                else                         out = lp + hp;
             }
             else if (st.filterModel == 17)
             {
-                if      (st.filterType == 0) out = lp - st.dpCoeffs[stage].nyqMatch * hp; // Matched LP
-                else if (st.filterType == 1) out = 2.0f * cur_R * bp;                     // Unity-peak BP
+                if      (st.filterType == 0) out = lp - st.dpCoeffs[stage].nyqMatch * hp;
+                else if (st.filterType == 1) out = 2.0f * cur_R * bp; // Unity-peak BP
                 else if (st.filterType == 2) out = hp;
                 else                         out = lp + hp;
             }
             else
             {
                 if      (st.filterType == 0) out = lp;
-                else if (st.filterType == 1) out = bp;
+                else if (st.filterType == 1) out = 2.0f * cur_R * bp; // Unity-peak BP (M18/19)
                 else if (st.filterType == 2) out = hp;
                 else                         out = lp + hp;
             }

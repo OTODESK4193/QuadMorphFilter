@@ -4,6 +4,31 @@ MITOSIS の開発・検証方式に準拠し、実測ログ（`verification/`）
 
 ---
 
+## V1.5.8（2026-12-26、Windows x64 / MSVC 19.51 / Ninja / JUCE 9.0.4）
+
+### 変更対象
+- **Model 18（Chebyshev Type I・案 18-B）**: 昇順 Q 配置（`pIdx = (stages - 1) - k` で中間段ピーク低減）、安全な `Q <= 18` 上限、`Type 1 (BP)` の各段 unity-peak 正規化（`2R*bp`）。
+- **Model 19（Bessel-Thomson・案 19-B）**: 旧 Butterworth 近似を撤廃し、Python 逆ベッセル多項式根（Durand-Kerner 法）で算出した **厳密な `-3 dB` 正規化 Bessel-Thomson 極テーブル（2/4/8/16 次、昇順 Q）** を `TptFilterState::BesselTable` に共有配置。`Phase (Res)` で真の Bessel ↔ Butterworth へ滑らかにモーフ、`Type 1 (BP)` unity-peak 正規化。
+- **Model 20（Elliptic / Cauer・案 20-B）**: 旧単一零点 `fz` 重複を撤廃し、**セクションごとの分散阻止域零点**（`LP: fc / (xi*cos(th))`, `HP: fc * xi * cos(th)` 鏡像、`a = gp/gz` [LP] / `gz/gp` [HP]、`setType()` 再計算トリガ追加）で最近接零点と最高 Q 極をペアリング＆昇順 Q 配置。`Q <= 18` 上限、`Type 1 (BP)` unity-peak 正規化。
+- **UI / Visualizer 同期**: `FilterPanel.cpp`（Model 18/19/20 説明更新）、`FilterVisualizer.cpp`（`BesselTable` 共有・分散 Elliptic LP/HP 零点・全モデル unity BP）。
+
+### 静的スキャン（`Tools/static_scan.py`）
+- `String::formatted.*%s` : **0**
+- `UI non-ASCII literals` : **0**
+
+### ビルド・スモーク検証・デプロイ結果
+- `build.ps1 -SetVersion 1.5.8 -SkipCopy -BuildTests`：**`BUILD_EXIT=0`**（新規 `/W4` 警告 **0**。既存警告のみ）。
+- Standalone 4 秒スモーク起動：**`SMOKE_EXITED_EARLY=False RESPONDING=True`**
+- `dist\latest\Quad-Morph Filter.exe`：`7,886,336 B` / `FileVersion=1.5.8`
+- `dist\latest\Quad-Morph Filter.vst3`：`7,436,288 B` / `FileVersion=1.5.8`
+- `C:\Program Files\Common Files\VST3\Quad-Morph Filter.vst3`：`7,436,288 B` / `FileVersion=1.5.8`（`ROBOCOPY_EXIT=1`）
+
+### 単体テスト（`QuadMorphFilterTests.exe`）— 保留（OS 側ブロック）
+- `M18_CHEBYSHEV_V2`、`M19_BESSEL_EXACT_V2`、`M20_ELLIPTIC_MULTIZERO_V2` を追加しリンク完了（`7,404,032 B`、全 35 テスト）。
+- V1.5.3〜V1.5.7 と同様に Windows 側で `Access is denied` となるため自動実行はスキップ。
+
+---
+
 ## V1.5.7（2026-12-26、Windows x64 / MSVC 19.51 / Ninja / JUCE 9.0.4）
 
 ### 変更対象
