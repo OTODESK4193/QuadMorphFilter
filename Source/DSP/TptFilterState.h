@@ -61,16 +61,37 @@ struct TptFilterState
     // ===== Bitcrush / SRR =====
     float srrPhase[2] = {};
     float srrHeld[2] = {};
+    float srrPrevHeld[2] = {};
     // srrBitSteps: std::pow(2, bits) を updateCoefficients() で事前計算してキャッシュ。
     // processSample() 内で std::pow を呼ばないためのリアルタイム安全対策。
     float srrBitSteps = 65536.0f;  // デフォルト = 2^16 (16bit)
 
-    // ===== Formant (Vowel) =====
-    float form_g[3] = {};
-    float form_R[3] = {};
-    float form_h[3] = {};
-    float form_s1[3][2] = {};
-    float form_s2[3][2] = {};
+    // ===== Formant (Vowel) - 4-band Peterson & Barney / Klatt =====
+    struct FormantTable
+    {
+        static constexpr float fHz[4][5] = {
+            {  730.f,  270.f,  300.f,  530.f,  400.f }, // F1 (a, i, u, e, o)
+            { 1090.f, 2290.f,  870.f, 1840.f,  840.f }, // F2
+            { 2440.f, 3010.f, 2240.f, 2480.f, 2800.f }, // F3
+            { 3400.f, 3700.f, 3300.f, 3500.f, 3400.f }  // F4 (singer's / presence)
+        };
+        static constexpr float bwHz[4][5] = {
+            {  80.f,  60.f,  65.f,  70.f,  70.f }, // BW1
+            { 110.f,  95.f,  90.f, 100.f,  90.f }, // BW2
+            { 160.f, 150.f, 130.f, 140.f, 135.f }, // BW3
+            { 240.f, 230.f, 210.f, 220.f, 220.f }  // BW4
+        };
+        // Type -> Vocal Tract Length scaling (type=1 is Male/Std for preset compatibility)
+        static constexpr float vtlScale[4] = { 1.18f, 1.00f, 1.38f, 0.72f };
+        // Phase-coherent alternating band gains
+        static constexpr float gains[4] = { 1.0f, -0.55f, 0.25f, -0.15f };
+    };
+
+    float form_g[4] = {};
+    float form_R[4] = {};
+    float form_h[4] = {};
+    float form_s1[4][2] = {};
+    float form_s2[4][2] = {};
 
     // ===== Comb Filter / Waveguide Mesh 共用遅延ライン =====
     //

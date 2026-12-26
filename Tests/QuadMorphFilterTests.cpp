@@ -30,6 +30,7 @@
 #include "../Source/DSP/TptFilterState.h"
 #include "../Source/DSP/TptFilter/Spectral/TptFilter_Spectral.h"
 #include "../Source/DSP/MasterLimiter.h"
+#include "../Source/DSP/ModelCapabilities.h"
 #include "../Source/PluginProcessor.h"
 #include "../Source/UI/FilterVisualizer.h"
 
@@ -1174,6 +1175,270 @@ int main(int argc, char* argv[])
             << "accDiff(0,1)=" << d01 << " accDiff(1,2)=" << d12
             << " bass60Rms=" << bassRms << " finite=" << (allFin ? 1 : 0);
         failures += reportResult("M2_TB303_COUPLED_V2", pass, oss.str());
+    }
+
+    // ------------------------------------------------------------------------
+    // M3: Model 3 Oberheim SEM V2 (instantaneous ZDF-NR OTA + Vicanek LP)
+    // ------------------------------------------------------------------------
+    {
+        auto runSem = [](int type, float fc, float res, double sr, double freq, double amp, int slope = 0)
+        {
+            auto fp = std::make_unique<TptFilter>();
+            TptFilter& f = *fp;
+            f.prepare(sr, 128, 2);
+            f.setOsMode(0);
+            f.setModel(3);
+            f.setType(type);
+            f.setSlope(slope);
+            f.setCutoff(fc);
+            f.setResonance(res);
+            juce::AudioBuffer<float> warm(2, 128 * 40);
+            warm.clear();
+            processInBlocks(f, warm, 128);
+            juce::AudioBuffer<float> buf(2, 4096);
+            for (int i = 0; i < 4096; ++i)
+            {
+                const float s = static_cast<float>(amp * std::sin(2.0 * kPi * freq * i / sr));
+                buf.setSample(0, i, s);
+                buf.setSample(1, i, s);
+            }
+            processInBlocks(f, buf, 128);
+            return buf;
+        };
+
+        bool allFin = true;
+        for (double sr : { 44100.0, 48000.0, 96000.0, 192000.0 })
+            for (float fc : { 20.0f, 500.0f, 5000.0f, 18000.0f })
+                for (float res : { 0.1f, 3.0f, 10.0f })
+                {
+                    auto b = runSem(0, fc, res, sr, 440.0, 0.3, 1);
+                    if (!bufferAllFinite(b) || calcPeak(b) > 20.0) allFin = false;
+                }
+
+        auto lp18 = runSem(0, 12000.0f, 0.707f, 48000.0, 18000.0, 0.02, 0);
+        const double amp18 = dftAmp(lp18.getReadPointer(0), 1024, 2560, 18000.0, 48000.0);
+        const double lp18Db = 20.0 * std::log10(std::max(1e-9, amp18) / 0.02);
+
+        // OTA nonlinear check: normalized BP response at Res=8 differs between 0.05 and 0.6 input
+        auto bpLow  = runSem(1, 1000.0f, 8.0f, 48000.0, 1000.0, 0.05, 0);
+        auto bpHigh = runSem(1, 1000.0f, 8.0f, 48000.0, 1000.0, 0.60, 0);
+        const double h3Low  = dftAmp(bpLow.getReadPointer(0),  1024, 2560, 3000.0, 48000.0) / std::max(1e-9, dftAmp(bpLow.getReadPointer(0), 1024, 2560, 1000.0, 48000.0));
+        const double h3High = dftAmp(bpHigh.getReadPointer(0), 1024, 2560, 3000.0, 48000.0) / std::max(1e-9, dftAmp(bpHigh.getReadPointer(0), 1024, 2560, 1000.0, 48000.0));
+
+        const bool pass = allFin && std::abs(lp18Db - (-7.83)) < 1.5 && (h3High > h3Low * 1.5);
+        std::ostringstream oss;
+        oss << std::fixed << std::setprecision(3)
+            << "lp18k=" << lp18Db << "dB (analog -7.83) h3(0.05/0.60)="
+            << h3Low << "/" << h3High << " finite=" << (allFin ? 1 : 0);
+        failures += reportResult("M3_SEM_V2", pass, oss.str());
+    }
+
+    // ------------------------------------------------------------------------
+    // M4: Model 4 Bitcrush/SRR V2 (TPDF dither + soft clock edge + Type modes)
+    // ------------------------------------------------------------------------
+    {
+        auto runM4 = [](int type, float fc, float res, double amp)
+        {
+            auto fp = std::make_unique<TptFilter>();
+            TptFilter& f = *fp;
+            f.prepare(48000.0, 128, 2);
+            f.setOsMode(0);
+            f.setModel(4);
+            f.setType(type);
+            f.setSlope(0);
+            f.setCutoff(fc);
+            f.setResonance(res);
+            juce::AudioBuffer<float> warm(2, 128 * 40);
+            warm.clear();
+            processInBlocks(f, warm, 128);
+            juce::AudioBuffer<float> buf(2, 4096);
+            for (int i = 0; i < 4096; ++i)
+            {
+                const float s = static_cast<float>(amp * std::sin(2.0 * kPi * 440.0 * i / 48000.0));
+                buf.setSample(0, i, s);
+                buf.setSample(1, i, s);
+            }
+            processInBlocks(f, buf, 128);
+            return buf;
+        };
+
+        auto lowTail = runM4(0, 6000.0f, 10.0f, 0.02);
+        const double tailRms = calcRms(lowTail, 1024, 2048);
+
+        std::array<juce::AudioBuffer<float>, 4> modes;
+        bool allFin = bufferAllFinite(lowTail);
+        for (int t = 0; t < 4; ++t)
+        {
+            modes[(size_t)t] = runM4(t, 2000.0f, 4.0f, 0.3);
+            if (!bufferAllFinite(modes[(size_t)t])) allFin = false;
+        }
+        double minTypeDiff = 1e9;
+        for (int a = 0; a < 4; ++a)
+            for (int b = a + 1; b < 4; ++b)
+            {
+                double mx = 0.0;
+                for (int i = 1024; i < 3072; ++i)
+                    mx = std::max(mx, static_cast<double>(std::abs(modes[(size_t)a].getSample(0, i) - modes[(size_t)b].getSample(0, i))));
+                minTypeDiff = std::min(minTypeDiff, mx);
+            }
+
+        const bool pass = allFin && tailRms > 1e-4 && minTypeDiff > 0.01;
+        std::ostringstream oss;
+        oss << std::scientific << std::setprecision(3)
+            << "ditherTailRms=" << tailRms << " minTypeDiff=" << minTypeDiff
+            << " finite=" << (allFin ? 1 : 0);
+        failures += reportResult("M4_BITCRUSH_V2", pass, oss.str());
+    }
+
+    // ------------------------------------------------------------------------
+    // M5: Model 5 Formant V2 (4-band Klatt BW + VTL types Female/Male/Child/Monster)
+    // ------------------------------------------------------------------------
+    {
+        auto runM5 = [](int type, float fc, float res, double sr, double freq)
+        {
+            auto fp = std::make_unique<TptFilter>();
+            TptFilter& f = *fp;
+            f.prepare(sr, 128, 2);
+            f.setOsMode(0);
+            f.setModel(5);
+            f.setType(type);
+            f.setSlope(0);
+            f.setCutoff(fc);
+            f.setResonance(res);
+            juce::AudioBuffer<float> warm(2, 128 * 40);
+            warm.clear();
+            processInBlocks(f, warm, 128);
+            juce::AudioBuffer<float> buf(2, 4096);
+            for (int i = 0; i < 4096; ++i)
+            {
+                const float s = static_cast<float>(0.25 * std::sin(2.0 * kPi * freq * i / sr));
+                buf.setSample(0, i, s);
+                buf.setSample(1, i, s);
+            }
+            processInBlocks(f, buf, 128);
+            return buf;
+        };
+
+        bool allFin = true;
+        for (double sr : { 44100.0, 48000.0, 96000.0, 192000.0 })
+            for (int t = 0; t < 4; ++t)
+                if (!bufferAllFinite(runM5(t, 20.0f, 3.0f, sr, 730.0)))
+                    allFin = false;
+
+        std::array<juce::AudioBuffer<float>, 4> vtls;
+        for (int t = 0; t < 4; ++t)
+            vtls[(size_t)t] = runM5(t, 20.0f, 4.0f, 48000.0, 730.0); // vowel 'a' F1=730 Hz
+
+        double minVtlDiff = 1e9;
+        for (int a = 0; a < 4; ++a)
+            for (int b = a + 1; b < 4; ++b)
+            {
+                double mx = 0.0;
+                for (int i = 1024; i < 3072; ++i)
+                    mx = std::max(mx, static_cast<double>(std::abs(vtls[(size_t)a].getSample(0, i) - vtls[(size_t)b].getSample(0, i))));
+                minVtlDiff = std::min(minVtlDiff, mx);
+            }
+
+        // Check F4 singer's formant presence on Male/Std (type=1, vowel 'a' F4=3400 Hz)
+        auto f4Buf = runM5(1, 20.0f, 5.0f, 48000.0, 3400.0);
+        const double f4Rms = calcRms(f4Buf, 1024, 2048);
+
+        const bool pass = allFin && minVtlDiff > 0.01 && f4Rms > 0.005;
+        std::ostringstream oss;
+        oss << std::fixed << std::setprecision(4)
+            << "minVtlDiff=" << minVtlDiff << " f4@3400Rms=" << f4Rms
+            << " finite=" << (allFin ? 1 : 0);
+        failures += reportResult("M5_FORMANT_V2", pass, oss.str());
+    }
+
+    // ------------------------------------------------------------------------
+    // V1: Full 28-model Visualizer audit + 0 dB C1 continuity
+    // ------------------------------------------------------------------------
+    {
+        // C1 continuity of dbToNormalizedY across 0 dB
+        const float eps = 0.01f;
+        const float yM = FilterVisualizer::dbToNormalizedY(-eps);
+        const float y0 = FilterVisualizer::dbToNormalizedY(0.0f);
+        const float yP = FilterVisualizer::dbToNormalizedY(+eps);
+        const float slopeMinus = (y0 - yM) / eps;
+        const float slopePlus  = (yP - y0) / eps;
+        const float slopeGap   = std::abs(slopePlus - slopeMinus);
+        const bool c1Ok = (slopeGap < 1.0e-4f)
+                       && (FilterVisualizer::dbToNormalizedY(72.0f) == 0.0f)
+                       && (FilterVisualizer::dbToNormalizedY(-96.0f) == 1.0f);
+
+        int bad = 0;
+        int deadCombos = 0;
+        int totalCombos = 0;
+        const float testFreqs[7] = { 20.0f, 100.0f, 500.0f, 1000.0f, 3000.0f, 10000.0f, 18000.0f };
+        for (int m = 0; m < 28; ++m)
+        {
+            auto [maxSl, hasLP, hasBP, hasHP, hasNotch] = getModelCaps(m);
+            const bool types[4] = { hasLP, hasBP, hasHP, hasNotch };
+            for (int sl = 0; sl <= maxSl; ++sl)
+            {
+                for (int t = 0; t < 4; ++t)
+                {
+                    if (!types[t]) continue;
+                    ++totalCombos;
+                    FilterVisualizer::Snapshot sn;
+                    sn.enabled = true;
+                    sn.model = m;
+                    sn.slope = sl;
+                    sn.type = t;
+                    sn.cutoff = 1000.0f;
+                    sn.res = 3.0f;
+                    sn.weight = 1.0f;
+                    sn.sampleRate = 48000.0f;
+                    float maxM = 0.0f;
+                    for (float freq : testFreqs)
+                    {
+                        const float mag = FilterVisualizer::magnitudeFor(freq, sn);
+                        if (!std::isfinite(mag) || mag < 0.0f) ++bad;
+                        maxM = std::max(maxM, mag);
+                    }
+                    if (maxM < 1.0e-5f) ++deadCombos;
+                }
+            }
+        }
+
+        // Targeted sync checks
+        FilterVisualizer::Snapshot s0bp{ true, 0, 0, 1, 1000.0f, 5.0f, 1.0f, 48000.0f };
+        const float m0bpPk = FilterVisualizer::magnitudeFor(1000.0f, s0bp);
+        FilterVisualizer::Snapshot s0lpL{ true, 0, 0, 0, 1000.0f, 0.707f, 1.0f, 48000.0f };
+        FilterVisualizer::Snapshot s0lpH{ true, 0, 0, 0, 1000.0f, 10.0f,  1.0f, 48000.0f };
+        const float m0pbDiffDb = std::abs(20.0f * std::log10(
+            FilterVisualizer::magnitudeFor(100.0f, s0lpH) / FilterVisualizer::magnitudeFor(100.0f, s0lpL)));
+
+        // Model 24 Up vs Down opposite shift around 1000 Hz
+        FilterVisualizer::Snapshot s24up{ true, 24, 0, 0, 5000.0f, 0.5f, 1.0f, 48000.0f };
+        FilterVisualizer::Snapshot s24dn{ true, 24, 0, 1, 5000.0f, 0.5f, 1.0f, 48000.0f };
+        const float m24HiUp = FilterVisualizer::magnitudeFor(1466.0f, s24up);
+        const float m24LoDn = FilterVisualizer::magnitudeFor(534.0f,  s24dn);
+        const bool m24Ok = (m24HiUp > 2.0f && m24LoDn > 2.0f);
+
+        // Model 5 VTL types distinct
+        float m5vals[4];
+        for (int t = 0; t < 4; ++t)
+        {
+            FilterVisualizer::Snapshot s5{ true, 5, 0, t, 20.0f, 4.0f, 1.0f, 48000.0f };
+            m5vals[t] = FilterVisualizer::magnitudeFor(730.0f, s5);
+        }
+        bool m5Ok = true;
+        for (int a = 0; a < 4; ++a)
+            for (int b = a + 1; b < 4; ++b)
+                if (std::abs(m5vals[a] - m5vals[b]) < 0.01f) m5Ok = false;
+
+        const bool pass = c1Ok && bad == 0 && deadCombos == 0
+                       && std::abs(m0bpPk - 1.0f) < 0.02f && m0pbDiffDb < 0.2f
+                       && m24Ok && m5Ok;
+        std::ostringstream oss;
+        oss << std::fixed << std::setprecision(5)
+            << "combos=" << totalCombos << " bad=" << bad << " dead=" << deadCombos
+            << " dBslopeGap=" << slopeGap << " m0bp=" << m0bpPk
+            << " m0pbDiff=" << m0pbDiffDb << "dB m24=" << (m24Ok ? 1 : 0)
+            << " m5=" << (m5Ok ? 1 : 0);
+        failures += reportResult("V1_VISUALIZER_28_MODELS_AUDIT", pass, oss.str());
     }
 
     // ------------------------------------------------------------------------

@@ -61,6 +61,9 @@ public:
     /** LFO index (0=LFO1, 1=LFO2, 2=LFO3) が LFO4 のアサイン先か。 */
     bool isRateModulated(int index) const { return lfoEngine.isRateModulated(index); }
 
+    /** LFO index (1=LFO2, 2=LFO3) の Spread 変調が有効か。 */
+    bool isLfoSpreadActive(int index) const { return lfoEngine.isSpreadActive(index); }
+
     /** その LFO が実際に走っているレート [Hz]（Sync / Free / LFO4 変調込み）。 */
     float getEffectiveLfoRate(int index) const { return lfoEngine.getEffectiveRate(index); }
 

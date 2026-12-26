@@ -14,39 +14,37 @@ namespace TptFilter_AnalogEmulation
         const float fc = st.smoothedDigitalCutoff;
         const float res = st.currentResVal;
 
-        // ----- Model 5: Formant -----
-        // フォルマント周波数テーブル（英語5母音、Peterson & Barney 1952ベース）
-        // Cutoff: 20Hz〜20kHz を 0〜4 にマップして5母音間を連続補間
-        //   idx=0:a(father), 1:i(see), 2:u(too), 3:e(met), 4:o(go)
-        // Res: フォルマントのQ（バンド幅）。小→ブロード(声っぽい), 大→シャープ(鋭い)
-        //   Q = 2.0 + res*3.0  →  range Q≈2.3(res=0.1) 〜 32(res=10)
-        //   Q < 2 だと母音特徴が消えるため下限を設ける
+        // ----- Model 5: Formant (V1.5.3: 4-band Klatt BW + VTL scaling) -----
+        // Cutoff: 20Hz..20kHz -> 0..4 morph across 5 vowels (a, i, u, e, o)
+        // Res:    scales Klatt-accurate per-band bandwidths (Q_f = f_eff / bw_eff)
+        // Type:   0=Female (1.18), 1=Male/Std (1.00), 2=Child (1.38), 3=Monster (0.72)
         if (st.filterModel == 5)
         {
             float v = juce::jlimit(0.0f, 4.0f,
                 juce::jmap(std::log10(fc), std::log10(20.0f), std::log10(20000.0f), 0.0f, 4.0f));
-            int   idx = (int)v;
-            float frac = v - idx;
+            int   idx = static_cast<int>(v);
+            float frac = v - static_cast<float>(idx);
             if (idx >= 4) { idx = 3; frac = 1.0f; }
 
-            float f1_map[5] = { 730.f, 270.f, 300.f, 530.f, 400.f };
-            float f2_map[5] = { 1090.f, 2290.f, 870.f, 1840.f, 840.f };
-            float f3_map[5] = { 2440.f, 3010.f, 2240.f, 2480.f, 2800.f };
-            float f_arr[3] = {
-                f1_map[idx] + (f1_map[idx + 1] - f1_map[idx]) * frac,
-                f2_map[idx] + (f2_map[idx + 1] - f2_map[idx]) * frac,
-                f3_map[idx] + (f3_map[idx + 1] - f3_map[idx]) * frac
-            };
+            const float vtl = TptFilterState::FormantTable::vtlScale[juce::jlimit(0, 3, st.filterType)];
+            const float bwScale = std::pow(10.0f,
+                juce::jmap(juce::jlimit(0.1f, 10.0f, res), 0.1f, 10.0f, 0.35f, -0.75f));
+            const float maxSafeFreq = static_cast<float>(st.sampleRate) * 0.45f;
 
-            // Q = 2.3 〜 32（下限2.3でフォルマント特徴を保持）
-            const float formQ = 2.0f + res * 3.0f;
-            const float formR = 1.0f / (2.0f * formQ);
-
-            for (int f = 0; f < 3; ++f)
+            for (int f = 0; f < 4; ++f)
             {
-                float wd = juce::MathConstants<float>::pi * f_arr[f] / (float)st.sampleRate;
+                const float fBase = TptFilterState::FormantTable::fHz[f][idx]
+                    + (TptFilterState::FormantTable::fHz[f][idx + 1] - TptFilterState::FormantTable::fHz[f][idx]) * frac;
+                const float bwBase = TptFilterState::FormantTable::bwHz[f][idx]
+                    + (TptFilterState::FormantTable::bwHz[f][idx + 1] - TptFilterState::FormantTable::bwHz[f][idx]) * frac;
+
+                const float fEff = juce::jlimit(20.0f, maxSafeFreq, fBase * vtl);
+                const float bwEff = juce::jmax(15.0f, bwBase * vtl * bwScale);
+                const float qEff = juce::jlimit(1.0f, 45.0f, fEff / bwEff);
+
+                const float wd = juce::MathConstants<float>::pi * fEff / static_cast<float>(st.sampleRate);
                 st.form_g[f] = std::tan(wd);
-                st.form_R[f] = formR;
+                st.form_R[f] = 1.0f / (2.0f * qEff);
                 st.form_h[f] = 1.0f / (1.0f + 2.0f * st.form_R[f] * st.form_g[f]
                     + st.form_g[f] * st.form_g[f]);
             }
@@ -89,30 +87,29 @@ namespace TptFilter_AnalogEmulation
         const int m = st.filterModel;
         const int ch = channel;
 
-        // ----- Model 5: Formant (Vowel) -----
+        // ----- Model 5: Formant (Vowel, V1.5.3: 4-band coherent unity-peak BP + soft sat) -----
         if (m == 5)
         {
-            float out_formant = 0.0f;
-            float gains[3] = { 1.0f, 0.5f, 0.2f };
+            constexpr float kSatDrive = 0.9f;
+            constexpr float kInvSatDrive = 1.0f / kSatDrive;
             for (int stage = 0; stage < st.currentStages; ++stage)
             {
-                float stage_in = out;
-                out_formant = 0.0f;
-                for (int f = 0; f < 3; ++f)
+                const float stage_in = out;
+                float out_formant = 0.0f;
+                for (int f = 0; f < 4; ++f)
                 {
-                    float hp = (stage_in
+                    const float hp = (stage_in
                         - (2.0f * st.form_R[f] + st.form_g[f]) * st.form_s1[f][ch]
                         - st.form_s2[f][ch]) * st.form_h[f];
-                    float bp = st.form_g[f] * hp + st.form_s1[f][ch];
-                    float lp = st.form_g[f] * bp + st.form_s2[f][ch];
+                    const float bp = st.form_g[f] * hp + st.form_s1[f][ch];
+                    const float lp = st.form_g[f] * bp + st.form_s2[f][ch];
                     st.form_s1[f][ch] = st.form_g[f] * hp + bp;
                     st.form_s2[f][ch] = st.form_g[f] * bp + lp;
 
-                    // Formant filter: BP出力固定。LP/HP/Notchはフォルマント特徴を損なう。
-                    // Type コンボは ModelCapabilities で BP のみ有効に設定済み。
-                    out_formant += bp * gains[f];
+                    // Unity-peak BP (2*R*bp) preserves Klatt spectral tilt regardless of band Q.
+                    out_formant += (2.0f * st.form_R[f] * bp) * TptFilterState::FormantTable::gains[f];
                 }
-                out = out_formant;
+                out = std::tanh(out_formant * kSatDrive) * kInvSatDrive;
             }
         }
         // ----- Model 21: Vactrol LPG -----

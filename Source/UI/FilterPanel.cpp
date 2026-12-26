@@ -50,7 +50,7 @@ namespace
         /*  2 */ "TB-303  -  Diode ladder with 8 Hz feedback high-pass. The classic acid squelch.",
         /*  3 */ "Oberheim SEM  -  2-pole multimode with soft band-pass saturation. Smooth and vocal.",
         /*  4 */ "Bitcrush  -  SVF followed by bit and sample-rate reduction.  Res = crush amount.",
-        /*  5 */ "Vowel Filter  -  Three formant band-passes.  Cutoff sweeps through A-E-I-O-U vowels.",
+        /*  5 */ "Vowel Filter  -  Four Klatt formant bands with VTL scaling.  Cutoff sweeps A-I-U-E-O.",
         /*  6 */ "Comb Filter  -  Tuned delay line with feedback.  Cutoff = pitch, Res = feedback depth.",
         /*  7 */ "MS-20  -  Sallen-Key with asymmetric drive and a DC blocker. Screams when pushed.",
         /*  8 */ "Phaser  -  Cascaded all-pass stages producing moving notches.  Res = feedback.",
@@ -464,6 +464,7 @@ void FilterPanel::refreshGroupControls(Group& g, const juce::String& suffix, int
         case 26: setTypeTexts("Blend", "BP", "Wet", "Notch");          break; // Phased Array
         case 22: setTypeTexts("Type0", "Type1", "Type2", "Type3");     break; // Modal Res
         case 4:  setTypeTexts("Warm", "Focus", "Bright", "Hollow");    break; // Bitcrush
+        case 5:  setTypeTexts("Female", "Male", "Child", "Monster");   break; // Formant VTL
         case 6:  setTypeTexts("Warm", "Metal", "Comb", "Phase");       break; // Comb
         default: setTypeTexts("LP", "BP", "HP", "Notch");              break;
     }

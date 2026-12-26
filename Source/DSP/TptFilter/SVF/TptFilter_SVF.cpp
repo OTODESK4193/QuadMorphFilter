@@ -32,56 +32,66 @@ namespace TptFilter_SVF
                 else                         out = lp + hp;
             }
         }
-        // ----- Model 4: Bitcrush (SVF part) -----
+        // ----- Model 4: Bitcrush (V1.5.3: Type-linked analog reconstruction SVF) -----
         else if (m == 4)
         {
             for (int stage = 0; stage < st.currentStages; ++stage)
             {
-                float hp = (out - (2.0f * st.R + st.g) * st.s1[stage][ch]
+                const float hp = (out - (2.0f * st.R + st.g) * st.s1[stage][ch]
                     - st.s2[stage][ch]) * st.h;
-                float bp = st.g * hp + st.s1[stage][ch];
-                float lp = st.g * bp + st.s2[stage][ch];
+                const float bp = st.g * hp + st.s1[stage][ch];
+                const float lp = st.g * bp + st.s2[stage][ch];
                 st.s1[stage][ch] = st.g * hp + bp;
                 st.s2[stage][ch] = st.g * bp + lp;
-                if (st.filterType == 0) out = lp;
-                else if (st.filterType == 1) out = bp;
-                else if (st.filterType == 2) out = hp;
-                else                         out = lp + hp;
+                if (st.filterType == 0)      out = std::tanh(lp * 1.15f) * (1.0f / 1.15f); // Warm
+                else if (st.filterType == 1) out = 2.0f * st.R * bp;                       // Focus (unity BP)
+                else if (st.filterType == 2) out = std::tanh(hp * 1.10f) * (1.0f / 1.10f); // Bright
+                else                         out = lp + hp;                                // Hollow (Notch)
             }
         }
-        // ----- Model 3: SEM (Oberheim) - OTA 非線形モデル -----
-        // 実機解析:
-        //   Oberheim SEM の VCF は OTA ベース 2 極 SVF。
-        //   飽和は OTA のテール電流（共鳴 BP フィードバック経路）で発生。
-        //   インテグレータはキャパシタ → 線形。
-        //   入力への直接 tanh は回路的に誤り（廃止）。
-        //
-        // 数学モデル（半陰的 ZDF）:
-        //   bp_sat = tanh(s1)             ← OTA 飽和
-        //   hp = (in - 2R·bp_sat - g·s1 - s2) / (1 + g²)
-        //   bp = g·hp + s1
-        //   lp = g·bp + s2
-        //   s1_new = g·hp + bp            ← 線形インテグレータ更新
-        //   s2_new = g·bp + lp
-        //   notch  = lp + hp              ← = in - 2R·bp_sat（SEM 固有）
+        // ----- Model 3: SEM (Oberheim) V1.5.3 - instantaneous ZDF-NR CA3080 OTA -----
+        //   Light input OTA sat + instantaneous implicit NR on bp + A*tanh(bp) = B
+        //   where A = 2R*g/(1+g^2), B = (g*inSat + s1 - g*s2)/(1+g^2).
+        //   Globally convergent (f'(bp) = 1 + A*sech^2(bp) >= 1.0).
+        //   Type 0 (LP) uses Vicanek-TPT matched LP (lp - svfNyqMatch*hp).
         else if (m == 3)
         {
             const float inv1g2 = 1.0f / (1.0f + st.g * st.g);
+            const float A = 2.0f * st.R * st.g * inv1g2;
+            constexpr float kInDrive = 1.10f;
+            constexpr float kInvInDrive = 1.0f / kInDrive;
             for (int stage = 0; stage < st.currentStages; ++stage)
             {
-                const float bp_sat = std::tanh(st.s1[stage][ch]);
-                float hp = (out
-                            - 2.0f * st.R * bp_sat
-                            - st.g * st.s1[stage][ch]
-                            - st.s2[stage][ch]) * inv1g2;
-                float bp = st.g * hp + st.s1[stage][ch];
-                float lp = st.g * bp + st.s2[stage][ch];
-                st.s1[stage][ch] = st.g * hp + bp;
-                st.s2[stage][ch] = st.g * bp + lp;
-                if (st.filterType == 0) out = lp;
+                const float inSat = std::tanh(out * kInDrive) * kInvInDrive;
+                float& s1 = st.s1[stage][ch];
+                float& s2 = st.s2[stage][ch];
+                const float B = (st.g * inSat + s1 - st.g * s2) * inv1g2;
+
+                float bp = B / (1.0f + A);
+                float bpSat = 0.0f;
+                for (int nr = 0; nr < 6; ++nr)
+                {
+                    bpSat = std::tanh(bp);
+                    const float sech2 = 1.0f - bpSat * bpSat;
+                    const float fVal = bp + A * bpSat - B;
+                    const float fPrime = 1.0f + A * sech2;
+                    const float dbp = fVal / fPrime;
+                    bp -= dbp;
+                    if (std::abs(dbp) < 1.0e-6f)
+                    {
+                        bpSat = std::tanh(bp);
+                        break;
+                    }
+                }
+
+                const float hp = (inSat - 2.0f * st.R * bpSat - st.g * s1 - s2) * inv1g2;
+                const float lp = st.g * bp + s2;
+                s1 = st.g * hp + bp;
+                s2 = st.g * bp + lp;
+                if (st.filterType == 0)      out = lp - st.svfNyqMatch * hp; // Vicanek matched LP
                 else if (st.filterType == 1) out = bp;
                 else if (st.filterType == 2) out = hp;
-                else                         out = lp + hp; // = in - 2R·bp_sat
+                else                         out = lp + hp;
             }
         }
         // ----- Model 14: CS-80 (Yamaha) - 入力飽和付き SVF -----

@@ -4,6 +4,36 @@ MITOSIS の開発・検証方式に準拠し、実測ログ（`verification/`）
 
 ---
 
+## V1.5.3（2026-12-26、Windows x64 / MSVC 19.51 / Ninja / JUCE 9.0.4）
+
+### 変更対象
+- **Model 3（SEM Oberheim・案 3-B）**: 軽い入力 OTA 飽和（`tanh(out * 1.1) / 1.1`）、`bp + A*tanh(bp) = B` に対する瞬時 ZDF-NR（最大 6 回、`f'(bp) >= 1`）、多段 `floorQ`、Type 0 (LP) への Vicanek-TPT マッチド LP 補正を適用。
+- **Model 4（Bitcrush / SRR・案 4-B）**: 最小ビット深度 `2 -> 3` bit 引き上げ、決定論的 TPDF ディザ（`noiseRng[ch]`、`[-1, +1]` LSB）、ラップ時クロックエッジ線形補間（`srrPrevHeld[2]`）、Type 連動再構成フィルター（`Warm` LP+tanh / `Focus` unity-peak BP / `Bright` HP+tanh / `Hollow` Notch）。
+- **Model 5（Formant / Vowel・案 5-B）**: `TptFilterState::FormantTable` を共有定数として 4 バンド（`F1..F4`、Peterson & Barney / Klatt 準拠）へ拡張。独立バンド幅 `BW` スケーリング、unity-peak BP（`2R*bp`）、位相同期交互ゲイン `{+1.0, -0.55, +0.25, -0.15}`、軽い声道 `tanh` 飽和、`Type` を VTL（`Female 1.18 / Male 1.00 / Child 1.38 / Monster 0.72`）に割当（`type=1` が既存互換標準）。
+- **UI 修正 1（ConfigPanel）**: 左カラム縦余白超過を修正し（`infoArea: 48->40`, 下余白 `8->4`, 行間 `8->5`, セクション間 `14->8`）、`OVERSAMPLING` ComboBox に所定の `22 px` 高さを確保。
+- **UI 修正 2 + 全 28 モデル描画監査（FilterVisualizer）**:
+  - `dbToNormalizedY()` を `0 dB` 以上 `sqrt` から C¹ 連続 `log1p`（`kLogC = 0.02506783f`）へ置換し、`0 dB` の折れ曲がりを解消。
+  - `kSmoothR` を `6 -> 1` に縮小（ピーク・ノッチの潰れ防止）。
+  - `readSnapshots()` に `xyDepth` / `cutoffAlgo` / `isLfoSpreadActive(1/2)` / 実 `sampleRate` を同期。
+  - `magnitudeFor()` の全 28 モデル監査差分を反映: Model 0（`comp` 除去、`floorQ`、unity-peak BP）、Model 1（2 極 `0.45*k` と `bassComp = 0.45`、4 極 BP/Notch）、Model 2（18nF/33nF 結合 + 160 Hz FB HPF 複素伝達関数）、Model 3（`comp` 除去、`floorQ`）、Model 4（unity-peak BP）、Model 5（4 バンド複素合成 + VTL）、Model 6 / 23（実 `sampleRate` 使用）、Model 10（全 4 遅延比平均）、Model 24（`Up`/`Down` 符号反映）、Model 26（`depth` 上限 `0.55`）。
+
+### 静的スキャン（`Tools/static_scan.py`）
+- `String::formatted.*%s` : **0**
+- `UI non-ASCII literals` : **0**
+
+### ビルド・スモーク検証・デプロイ結果
+- `build.ps1 -SetVersion 1.5.3 -SkipCopy -BuildTests`：**`BUILD_EXIT=0`**（新規 `/W4` 警告 **0**。既存警告のみ）。
+- Standalone 4 秒スモーク起動：**`SMOKE_EXITED_EARLY=False RESPONDING=True`**
+- `dist\latest\Quad-Morph Filter.exe`：`7,872,000 B` / `FileVersion=1.5.3` / `ProductVersion=1.5.3`
+- `dist\latest\Quad-Morph Filter.vst3`：`7,422,464 B` / `FileVersion=1.5.3` / `ProductVersion=1.5.3`
+- `C:\Program Files\Common Files\VST3\Quad-Morph Filter.vst3`：`7,422,464 B` / `FileVersion=1.5.3` / `ProductVersion=1.5.3`（`ROBOCOPY_EXIT=1`）
+
+### 単体テスト（`QuadMorphFilterTests.exe`）— 保留（環境ブロック）
+- `V1_VISUALIZER_28_MODELS_AUDIT`、`M3_SEM_V2`、`M4_BITCRUSH_V2`、`M5_FORMANT_V2` を含む全 20 項目のテストを追加しリンク完了（`7,357,440 B`）。
+- ただし `QuadMorphFilterTests.exe` 起動時に Windows 側で **`Access is denied`** が返り（サンドボックス内・外・`Start-Process` いずれも同様、`OPENREAD=OK`、ACL は `RX` あり）、未実行。ユーザー側でのセキュリティ通知確認・手動実行後に生ログを追記する。
+
+---
+
 ## V1.5.2（2026-12-26、Windows x64 / MSVC 19.51 / Ninja / JUCE 9.0.4）
 
 ### 変更対象

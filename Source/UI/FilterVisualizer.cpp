@@ -5,19 +5,20 @@
 #include "ColorPalette.h"
 #include "../PluginProcessor.h"
 #include "../DSP/MorphEngine.h"
+#include "../DSP/TptFilterState.h"
 
 #include <algorithm>
 #include <cmath>
+#include <complex>
 
 namespace
 {
     // ---- dB 軸 ----
-    // 共鳴ピークは +70dB を超えるモデルがあるが、線形にすると通過帯域が
-    // 潰れて読めなくなる。0dB より上だけ平方根で圧縮し、
-    // 「ピークの高さ順」は保ったまま全体を 1 画面に収める。
-    constexpr float kDbMax = 72.0f;    // 表示上限
-    constexpr float kDbMin = -96.0f;   // 表示下限
-    constexpr float kZeroT = 0.30f;    // 0dB の縦位置（0=上端, 1=下端）
+    // C1-continuous log1p compression above 0 dB (slope matches linear -96..0 dB side).
+    constexpr float kDbMax = 72.0f;
+    constexpr float kDbMin = -96.0f;
+    constexpr float kZeroT = 0.30f;
+    constexpr float kLogC  = 0.02506783f;
 
     constexpr float kFreqMin = 20.0f;
     constexpr float kFreqMax = 20000.0f;
@@ -46,17 +47,22 @@ float FilterVisualizer::freqToX(float f, juce::Rectangle<float> r) noexcept
     return r.getX() + t * r.getWidth();
 }
 
-float FilterVisualizer::dbToY(float db, juce::Rectangle<float> r) noexcept
+float FilterVisualizer::dbToNormalizedY(float db) noexcept
 {
     db = juce::jlimit(kDbMin, kDbMax, db);
 
     float t;
     if (db >= 0.0f)
-        t = kZeroT * (1.0f - std::sqrt(db / kDbMax));       // 上側は圧縮
+        t = kZeroT * (1.0f - std::log1p(kLogC * db) / std::log1p(kLogC * kDbMax));
     else
-        t = kZeroT + (1.0f - kZeroT) * (-db / -kDbMin);     // 下側は線形
+        t = kZeroT + (1.0f - kZeroT) * (-db / -kDbMin);
 
-    return r.getY() + juce::jlimit(0.0f, 1.0f, t) * r.getHeight();
+    return juce::jlimit(0.0f, 1.0f, t);
+}
+
+float FilterVisualizer::dbToY(float db, juce::Rectangle<float> r) noexcept
+{
+    return r.getY() + dbToNormalizedY(db) * r.getHeight();
 }
 
 // ==========================================================================
@@ -77,10 +83,45 @@ void FilterVisualizer::readSnapshots()
 
     const bool cutIsRand1 = ((int)raw("lfo2wave") == 3) && (raw("lfo2en") > 0.5f);
     const bool resIsRand1 = ((int)raw("lfo3wave") == 3) && (raw("lfo3en") > 0.5f);
+    const bool cutUseMod4 = cutIsRand1 || processor.isLfoSpreadActive(1);
+    const bool resUseMod4 = resIsRand1 || processor.isLfoSpreadActive(2);
 
     // DSP 側と同じ関数を使うので、表示と実音が必ず一致する
-    const auto cM = MorphEngine::computeModulation(cPos, lfo2Mod4, cutIsRand1);
-    const auto rM = MorphEngine::computeModulation(rPos, lfo3Mod4, resIsRand1);
+    const auto cM = MorphEngine::computeModulation(cPos, lfo2Mod4, cutUseMod4);
+    const auto rM = MorphEngine::computeModulation(rPos, lfo3Mod4, resUseMod4);
+
+    // ---- XY Depth / Cutoff Algo (sync with processBlock) ----
+    const auto mPos = processor.getLfoPos(0);
+    const int cutoffAlgo = juce::roundToInt(raw("cutoffAlgo"));
+    float xyCutoff, xyRes;
+    if (cutoffAlgo == 1)
+    {
+        const float devX = (mPos.x - 0.5f) * 2.0f;
+        const float devY = (0.5f - mPos.y) * 2.0f;
+        xyCutoff = 632.0f * std::pow(2.0f, devX * 4.0f);
+        xyRes = 1.0f * std::pow(2.0f, devY * 2.0f);
+    }
+    else if (cutoffAlgo == 2)
+    {
+        const float devX = (mPos.x - 0.5f) * 2.0f;
+        const float devY = (0.5f - mPos.y) * 2.0f;
+        const float octX = (devX >= 0.0f) ? devX * 5.0f : devX * 3.0f;
+        const float octY = (devY >= 0.0f) ? devY * 3.0f : devY * 2.0f;
+        xyCutoff = 632.0f * std::pow(2.0f, octX);
+        xyRes = 1.0f * std::pow(2.0f, octY);
+    }
+    else
+    {
+        xyCutoff = 20.0f * std::pow(1000.0f, mPos.x);
+        xyRes = 0.1f + (1.0f - mPos.y) * 9.9f;
+    }
+    xyCutoff = juce::jlimit(20.0f, 20000.0f, xyCutoff);
+    xyRes = juce::jlimit(0.1f, 10.0f, xyRes);
+    const float xyDepth = juce::jlimit(0.0f, 1.0f, raw("xyDepth") / 100.0f);
+    const bool  xyActive = (xyDepth > 1.0e-4f);
+
+    const double srRaw = processor.getSampleRate();
+    const float hostSr = (srRaw > 1000.0) ? static_cast<float>(srRaw) : 48000.0f;
 
     // ---- Solo 状態（DSP 側と同じく Enable より優先）----
     soloIdx = processor.soloFilter.load();
@@ -102,18 +143,24 @@ void FilterVisualizer::readSnapshots()
         sn.model = juce::roundToInt(raw("model" + s));
         sn.slope = juce::roundToInt(raw("slope" + s));
         sn.type = juce::roundToInt(raw("type" + s));
+        sn.sampleRate = hostSr;
 
         const int cutSrc = juce::jlimit(0, 4, juce::roundToInt(raw("lfoCutSrc" + s)));
         const int resSrc = juce::jlimit(0, 4, juce::roundToInt(raw("lfoResSrc" + s)));
 
-        const float baseCutoff = raw("cutoff" + s);
-        const float baseRes = raw("res" + s);
+        float baseCutoff = raw("cutoff" + s);
+        float baseRes = raw("res" + s);
+        if (xyActive)
+        {
+            baseCutoff *= std::pow(xyCutoff / baseCutoff, xyDepth);
+            baseRes    *= std::pow(xyRes    / baseRes,    xyDepth);
+        }
 
         sn.cutoff = (cutSrc > 0)
-            ? baseCutoff * std::pow(2.0f, 4.0f * cM[(size_t)(cutSrc - 1)])
+            ? MorphEngine::applyFrequencyMod(baseCutoff, cM[(size_t)(cutSrc - 1)])
             : baseCutoff;
         sn.res = (resSrc > 0)
-            ? baseRes * std::pow(2.0f, 2.0f * rM[(size_t)(resSrc - 1)])
+            ? MorphEngine::applyResonanceMod(baseRes, rM[(size_t)(resSrc - 1)])
             : baseRes;
 
         sn.cutoff = juce::jlimit(kFreqMin, kFreqMax, sn.cutoff);
@@ -122,7 +169,6 @@ void FilterVisualizer::readSnapshots()
     }
 
     // ---- モーフの重み（processBlock と同一アルゴリズム）----
-    const auto mPos = processor.getLfoPos(0);
     std::array<float, 4> wMix{};
 
     if (enabledCount <= 1)
@@ -183,12 +229,20 @@ float FilterVisualizer::magnitudeFor(float freq, const Snapshot& sn)
         float adjustedRes = res;
         if (modelIdx != 14 && stages > 1)
             adjustedRes = res * std::pow(0.6f, std::log2((float)stages));
+        if (modelIdx == 0 || modelIdx == 3)
+            adjustedRes = std::max((stages > 1) ? 0.5f : 0.35f, adjustedRes);
         const float d = 1.0f / juce::jlimit(0.1f, 10.0f, adjustedRes);
         const float den = std::sqrt(std::pow(1.0f - w2, 2.0f) + std::pow(w_norm * d, 2.0f));
         float m = 1.0f / den;
-        if (t == 1) m *= w_norm; else if (t == 2) m *= w2; else if (t == 3) m *= std::abs(1.0f - w2);
+        if (t == 1)
+        {
+            m *= w_norm;
+            if (modelIdx == 0 || modelIdx == 4) m *= d; // unity-peak BP (2*R*bp)
+        }
+        else if (t == 2) m *= w2;
+        else if (t == 3) m *= std::abs(1.0f - w2);
         mag = std::pow(m, (float)stages);
-        if (modelIdx == 0 || modelIdx == 4 || modelIdx == 16)
+        if (modelIdx == 4 || modelIdx == 16)
             mag *= (1.0f + res * 0.1f);
         if (modelIdx == 9)
             mag *= juce::jmap(juce::jlimit(0.1f, 10.0f, res), 0.1f, 10.0f, 1.0f, 5.0f);
@@ -197,14 +251,47 @@ float FilterVisualizer::magnitudeFor(float freq, const Snapshot& sn)
     {
         // Waveguide: コム状共鳴スペクトル
         const int stages = (slopeIdx == 0) ? 1 : (slopeIdx == 1) ? 2 : (slopeIdx == 2) ? 4 : 8;
-        const float delaySamples = 44100.0f / juce::jlimit(20.0f, 20000.0f, fc);
+        const float sr = (sn.sampleRate > 1000.0f) ? sn.sampleRate : 48000.0f;
+        const float delaySamples = sr / juce::jlimit(20.0f, 20000.0f, fc);
         const float fb = juce::jmap(juce::jlimit(0.1f, 10.0f, res), 0.1f, 10.0f, 0.0f, 0.99f);
-        const float wD = 2.0f * juce::MathConstants<float>::pi * freq * (delaySamples / 44100.0f);
+        const float wD = 2.0f * juce::MathConstants<float>::pi * freq * (delaySamples / sr);
         const float comb_mag = 1.0f / std::sqrt(1.0f + fb * fb - 2.0f * fb * std::cos(wD));
         const float mm = (t == 0) ? comb_mag : (0.5f + 0.5f * comb_mag);
         mag = std::pow(mm, (float)stages);
     }
-    else if (modelIdx == 1 || modelIdx == 12 || modelIdx == 13 || modelIdx == 15)
+    else if (modelIdx == 1)
+    {
+        // Moog Ladder V2: continuous bassComp=0.45, dedicated 2-pole (0.45*k) & 4-pole
+        const float r_moog = juce::jmap(juce::jlimit(0.1f, 10.0f, res), 0.1f, 10.0f, 0.0f, 4.5f);
+        if (slopeIdx == 0)
+        {
+            const float k = r_moog * 0.45f;
+            const float re = 1.0f - w2 + k;
+            const float im = 2.0f * w_norm;
+            const float den = std::max(std::sqrt(re * re + im * im), 0.005f);
+            mag = 1.0f / den;
+            if (t == 1)      mag *= 2.0f * w_norm;
+            else if (t == 2) mag *= w2;
+            else if (t == 3) mag *= std::abs(1.0f - w2);
+            mag *= (1.0f + 0.45f * k);
+        }
+        else
+        {
+            const int cascade = (slopeIdx == 1) ? 1 : (slopeIdx == 2) ? 2 : 4;
+            const float r_sc = r_moog * std::pow(0.7f, std::log2((float)cascade));
+            const float real_p = std::pow(1.0f - w2, 2.0f) - 4.0f * w2 + r_sc;
+            const float imag_p = 4.0f * w_norm * (1.0f - w2);
+            const float denom = std::max(std::sqrt(real_p * real_p + imag_p * imag_p), 0.005f);
+            mag = 1.0f / denom;
+            if (t == 1)      mag *= 4.0f * w_norm * std::sqrt(w2 + 4.0f);
+            else if (t == 2) mag *= w2 * w2;
+            else if (t == 3) mag *= (1.0f + w2 * w2);
+            mag = std::pow(mag, (float)cascade);
+            mag *= (1.0f + 0.45f * r_sc);
+        }
+        mag = std::min(mag, 1000.0f);
+    }
+    else if (modelIdx == 12 || modelIdx == 13 || modelIdx == 15)
     {
         const float r_scale = (modelIdx == 13) ? 5.0f : 4.5f;
         const float r_moog = juce::jmap(juce::jlimit(0.1f, 10.0f, res), 0.1f, 10.0f, 0.0f, r_scale);
@@ -237,73 +324,80 @@ float FilterVisualizer::magnitudeFor(float freq, const Snapshot& sn)
     }
     else if (modelIdx == 2)
     {
-        // TB-303 Diode Ladder（Stinchcombe 4 極モデル + Accent による Φ シフト）
-        static constexpr float accentPhi[4] = { 1.0f, 1.21f, 1.56f, 1.56f };
-        const float phi = accentPhi[juce::jlimit(0, 3, slopeIdx)];
-        const float fc_eff = juce::jlimit(20.0f, 20000.0f, fc * phi);
+        // TB-303 V2: coupled 18nF/33nF ladder + 160 Hz feedback-path HPF + Accent
+        static constexpr float accentPhi[3] = { 1.0f, 1.21f, 1.56f };
+        static constexpr float kMaxTab[3]   = { 18.5f, 21.0f, 23.5f };
+        static constexpr float accDriveTab[3] = { 1.15f, 1.55f, 2.10f };
+        const int accIdx = juce::jlimit(0, 2, slopeIdx);
+        const float fcPole = juce::jlimit(20.0f, 20000.0f, (fc * accentPhi[accIdx]) / 1.421f);
+        const float k = juce::jlimit(0.0f, kMaxTab[accIdx],
+            juce::jmap(juce::jlimit(0.1f, 10.0f, res), 0.1f, 10.0f, 0.0f, kMaxTab[accIdx]));
+        const float w = freq / fcPole;
+        const float tau1 = 18.0f / 33.0f;
 
-        static constexpr float kMaxTab[4] = { 3.5f, 3.7f, 3.85f, 3.85f };
-        const float k_max = kMaxTab[juce::jlimit(0, 3, slopeIdx)];
+        using cf = std::complex<float>;
+        const cf d0(2.0f, tau1 * w), d1(2.0f, w), d2(2.0f, w), d3(1.0f, w);
+        const cf m0 = -1.0f / d0;
+        const cf dp1 = d1 + m0;
+        const cf r1 = -m0;
+        const cf m1 = -1.0f / dp1;
+        const cf dp2 = d2 + m1;
+        const cf r2 = -m1 * r1;
+        const cf m2 = -1.0f / dp2;
+        const cf dp3 = d3 + m2;
+        const cf r3 = -m2 * r2;
+        const cf y4 = r3 / dp3;
 
-        float k = juce::jmap(juce::jlimit(0.1f, 10.0f, res), 0.1f, 10.0f, 0.0f, k_max);
-        if (k > 3.8f)
-        {
-            const float excess = k - 3.8f;
-            k = 3.8f + excess / (1.0f + excess * 0.6f);
-        }
+        const float wHp = freq / 160.0f;
+        const cf hFb = cf(0.0f, wHp) / cf(1.0f, wHp);
+        const cf hCl = (y4 * accDriveTab[accIdx]) / (cf(1.0f, 0.0f) + k * hFb * y4);
+        const float hpf8 = (freq / 8.0f) / std::sqrt(1.0f + (freq / 8.0f) * (freq / 8.0f));
 
-        const float w_tb = freq / fc_eff;
-        const float w2_tb = w_tb * w_tb;
-        const float hpf_mag = (freq / 8.0f) / std::sqrt(1.0f + std::pow(freq / 8.0f, 2.0f));
-
-        const float real_p = std::pow(1.0f - w2_tb, 2.0f) - 4.0f * w2_tb + k;
-        const float imag_p = 4.0f * w_tb * (1.0f - w2_tb);
-        const float denom = std::max(std::sqrt(real_p * real_p + imag_p * imag_p), 0.003f);
-        const float g_loss = 1.0f / (1.0f + k * 0.07f);
-
-        mag = (1.0f / denom) * hpf_mag * g_loss;
+        mag = std::abs(hCl) * hpf8 * 0.9f;
         mag = std::min(mag, 1000.0f);
     }
     else if (modelIdx == 5)
     {
-        // Formant (Vowel)
-        float v = juce::jmap(std::log10(freqLimit), std::log10(20.0f), std::log10(20000.0f), 0.0f, 4.0f);
-        int idx_v = (int)v;
-        float frac = v - (float)idx_v;
+        // Formant (Vowel) V1.5.3: 4-band Klatt BW + VTL + phase-coherent alternating sum
+        float v = juce::jlimit(0.0f, 4.0f,
+            juce::jmap(std::log10(freqLimit), std::log10(20.0f), std::log10(20000.0f), 0.0f, 4.0f));
+        int idx_v = static_cast<int>(v);
+        float frac = v - static_cast<float>(idx_v);
         if (idx_v >= 4) { idx_v = 3; frac = 1.0f; }
-        if (idx_v < 0) { idx_v = 0; frac = 0.0f; }
 
-        static constexpr float f1_m[5] = { 730.f, 270.f, 300.f, 530.f, 400.f };
-        static constexpr float f2_m[5] = { 1090.f, 2290.f, 870.f, 1840.f, 840.f };
-        static constexpr float f3_m[5] = { 2440.f, 3010.f, 2240.f, 2480.f, 2800.f };
+        const float vtl = TptFilterState::FormantTable::vtlScale[juce::jlimit(0, 3, t)];
+        const float bwScale = std::pow(10.0f,
+            juce::jmap(juce::jlimit(0.1f, 10.0f, res), 0.1f, 10.0f, 0.35f, -0.75f));
+        const float sr = (sn.sampleRate > 1000.0f) ? sn.sampleRate : 48000.0f;
+        const float maxSafeFreq = sr * 0.45f;
 
-        const float f_arr[3] = {
-            f1_m[idx_v] + (f1_m[idx_v + 1] - f1_m[idx_v]) * frac,
-            f2_m[idx_v] + (f2_m[idx_v + 1] - f2_m[idx_v]) * frac,
-            f3_m[idx_v] + (f3_m[idx_v + 1] - f3_m[idx_v]) * frac
-        };
-
-        const float formQ = 2.0f + juce::jlimit(0.1f, 10.0f, res) * 3.0f;
-        const float d_f = 1.0f / formQ;
-        static constexpr float gains[3] = { 1.0f, 0.5f, 0.2f };
-
-        float mag_sum = 0.0f;
-        for (int f = 0; f < 3; ++f)
+        std::complex<float> sum(0.0f, 0.0f);
+        for (int f = 0; f < 4; ++f)
         {
-            const float w_f = freq / juce::jlimit(20.0f, 20000.0f, f_arr[f]);
-            float m_f = 1.0f / std::sqrt(std::pow(1.0f - w_f * w_f, 2.0f) + std::pow(w_f * d_f, 2.0f));
-            m_f *= w_f;
-            mag_sum += m_f * gains[f];
+            const float fBase = TptFilterState::FormantTable::fHz[f][idx_v]
+                + (TptFilterState::FormantTable::fHz[f][idx_v + 1] - TptFilterState::FormantTable::fHz[f][idx_v]) * frac;
+            const float bwBase = TptFilterState::FormantTable::bwHz[f][idx_v]
+                + (TptFilterState::FormantTable::bwHz[f][idx_v + 1] - TptFilterState::FormantTable::bwHz[f][idx_v]) * frac;
+
+            const float fEff = juce::jlimit(20.0f, maxSafeFreq, fBase * vtl);
+            const float bwEff = juce::jmax(15.0f, bwBase * vtl * bwScale);
+            const float qEff = juce::jlimit(1.0f, 45.0f, fEff / bwEff);
+
+            const float w_f = freq / fEff;
+            const std::complex<float> num(0.0f, w_f / qEff);
+            const std::complex<float> den(1.0f - w_f * w_f, w_f / qEff);
+            sum += (num / den) * TptFilterState::FormantTable::gains[f];
         }
-        mag = mag_sum;
+        mag = std::abs(sum);
     }
     else if (modelIdx == 6)
     {
         const int stages = (slopeIdx == 0) ? 1 : (slopeIdx == 1) ? 2 : (slopeIdx == 2) ? 4 : 8;
-        const float delaySamples = 44100.0f / freqLimit;
+        const float sr = (sn.sampleRate > 1000.0f) ? sn.sampleRate : 48000.0f;
+        const float delaySamples = sr / freqLimit;
         float fb = juce::jmap(res, 0.1f, 10.0f, 0.0f, 0.95f);
         if (t == 1 || t == 3) fb = -fb;
-        const float wD = 2.0f * juce::MathConstants<float>::pi * freq * (delaySamples / 44100.0f);
+        const float wD = 2.0f * juce::MathConstants<float>::pi * freq * (delaySamples / sr);
         const float m = (t == 0 || t == 1)
             ? (1.0f / std::sqrt(1.0f + fb * fb - 2.0f * fb * std::cos(wD)))
             : std::sqrt(1.0f + fb * fb + 2.0f * fb * std::cos(wD));
@@ -351,13 +445,15 @@ float FilterVisualizer::magnitudeFor(float freq, const Snapshot& sn)
 
         const float fb_fdn = juce::jmap(juce::jlimit(0.1f, 10.0f, res), 0.1f, 10.0f, 0.0f, 0.98f);
         const float baseD = base_ms_vis / 1000.0f;
-        const float wD1 = 2.0f * juce::MathConstants<float>::pi * freq * baseD;
-        const float wD2 = 2.0f * juce::MathConstants<float>::pi * freq * (baseD * 1.313f);
-        const float fdn1 = 1.0f / std::sqrt(juce::jmax(0.001f,
-            1.0f + fb_fdn * fb_fdn - 2.0f * fb_fdn * std::cos(wD1)));
-        const float fdn2 = 1.0f / std::sqrt(juce::jmax(0.001f,
-            1.0f + fb_fdn * fb_fdn - 2.0f * fb_fdn * std::cos(wD2)));
-        const float fdn_mag = (fdn1 + fdn2) * 0.5f;
+        static constexpr float fdnRatios[4] = { 1.0f, 1.313f, 1.637f, 1.911f };
+        float fdn_mag = 0.0f;
+        for (int line = 0; line < 4; ++line)
+        {
+            const float wD = 2.0f * juce::MathConstants<float>::pi * freq * (baseD * fdnRatios[line]);
+            fdn_mag += 1.0f / std::sqrt(juce::jmax(0.001f,
+                1.0f + fb_fdn * fb_fdn - 2.0f * fb_fdn * std::cos(wD)));
+        }
+        fdn_mag *= 0.25f;
 
         mag = svf_mag * (0.6f + fdn_mag * 0.4f);
     }
@@ -525,7 +621,9 @@ float FilterVisualizer::magnitudeFor(float freq, const Snapshot& sn)
             ? (logFc_bode - logCenter_bode) / (logCenter_bode - logMin_bode)
             : (logFc_bode - logCenter_bode) / (logMax_bode - logCenter_bode);
         const float shiftHz = norm_bode * 1000.0f;
-        mag = (std::abs(freq - (1000.0f + shiftHz)) < 80.0f) ? 6.0f : 1.0f;
+        const float signedShift = (t == 1) ? -shiftHz : shiftHz;
+        const float shiftedPos = juce::jlimit(20.0f, 20000.0f, 1000.0f + signedShift);
+        mag = (std::abs(freq - shiftedPos) < 80.0f) ? 6.0f : 1.0f;
     }
     else if (modelIdx == 25)
     {
@@ -569,7 +667,7 @@ float FilterVisualizer::magnitudeFor(float freq, const Snapshot& sn)
         const int stages_pa = (slopeIdx == 0) ? 2 : (slopeIdx == 1) ? 4 : (slopeIdx == 2) ? 8 : 16;
         const float phi_pa = -2.0f * std::atan(w_norm);
         const float totalPhase = (float)stages_pa * phi_pa;
-        const float depth = juce::jmap(juce::jlimit(0.1f, 10.0f, res), 0.1f, 10.0f, 0.0f, 0.8f);
+        const float depth = juce::jmap(juce::jlimit(0.1f, 10.0f, res), 0.1f, 10.0f, 0.0f, 0.55f);
         if (t == 0) mag = (1.0f + depth) * std::abs(std::cos(totalPhase * 0.5f));
         else        mag = 2.0f * std::abs(std::sin(totalPhase * 0.5f)) * (1.0f + depth);
     }
@@ -727,7 +825,7 @@ void FilterVisualizer::paint(juce::Graphics& g)
     }
 
     // ---- 移動平均で滑らかにする ----
-    constexpr int kSmoothR = 6;
+    constexpr int kSmoothR = 1;
     auto smoothInto = [this, numPts](std::array<float, kMaxPoints>& buf)
     {
         for (int px = 0; px < numPts; ++px)

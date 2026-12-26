@@ -33,9 +33,11 @@ public:
         float cutoff = 1000.0f;
         float res = 0.707f;
         float weight = 0.0f;    // モーフの重み（0..1）
+        float sampleRate = 48000.0f;
     };
 
     static float magnitudeFor(float freq, const Snapshot& s);
+    static float dbToNormalizedY(float db) noexcept;
 
 private:
     void timerCallback() override { repaint(); }

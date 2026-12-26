@@ -1,11 +1,11 @@
 // ==========================================
-// UI/ConfigPanel.cpp   (V1.5.2: 2-column layout with LIMITER / CLIPPER section)
+// UI/ConfigPanel.cpp   (V1.5.3: fix left-column vertical overflow for OS ComboBox)
 // ==========================================
 #include "ConfigPanel.h"
 #include "../PluginProcessor.h"
 
 #ifndef QUADMORPH_VERSION
- #define QUADMORPH_VERSION "1.5.2"
+ #define QUADMORPH_VERSION "1.5.3"
 #endif
 
 namespace
@@ -172,8 +172,8 @@ void ConfigPanel::refreshTheme()
 void ConfigPanel::resized()
 {
     auto full = getLocalBounds().reduced(QMUI::kMargin, 0);
-    infoArea = full.removeFromBottom(48);
-    full.removeFromBottom(8);
+    infoArea = full.removeFromBottom(40);
+    full.removeFromBottom(4);
 
     const int colW = (full.getWidth() - kGapCols) / 2;
     auto left  = full.removeFromLeft(colW);
@@ -182,7 +182,7 @@ void ConfigPanel::resized()
 
     // ---- LEFT COLUMN ----
     morphHeaderArea = left.removeFromTop(QMUI::kHeadH);
-    left.removeFromTop(8);
+    left.removeFromTop(5);
 
     morphRow1 = left.removeFromTop(QMUI::kCtrlH);
     {
@@ -190,7 +190,7 @@ void ConfigPanel::resized()
         r.removeFromLeft(kLeftLabelW);
         morphBlendCombo.setBounds(r.removeFromLeft(kComboW));
     }
-    left.removeFromTop(8);
+    left.removeFromTop(5);
 
     morphRow2 = left.removeFromTop(QMUI::kCtrlH);
     {
@@ -198,7 +198,7 @@ void ConfigPanel::resized()
         r.removeFromLeft(kLeftLabelW);
         cutoffAlgoCombo.setBounds(r.removeFromLeft(kComboW));
     }
-    left.removeFromTop(8);
+    left.removeFromTop(5);
 
     morphRow3 = left.removeFromTop(QMUI::kCtrlH);
     {
@@ -208,9 +208,9 @@ void ConfigPanel::resized()
                                     .withSizeKeepingCentre(juce::jmin(240, r.getWidth()), QMUI::kBarH));
     }
 
-    left.removeFromTop(14);
-    displayHeaderArea = left.removeFromTop(QMUI::kHeadH);
     left.removeFromTop(8);
+    displayHeaderArea = left.removeFromTop(QMUI::kHeadH);
+    left.removeFromTop(5);
 
     displayRowArea = left.removeFromTop(QMUI::kCtrlH);
     {
@@ -219,9 +219,9 @@ void ConfigPanel::resized()
         themeCombo.setBounds(r.removeFromLeft(kComboW));
     }
 
-    left.removeFromTop(14);
-    qualityHeaderArea = left.removeFromTop(QMUI::kHeadH);
     left.removeFromTop(8);
+    qualityHeaderArea = left.removeFromTop(QMUI::kHeadH);
+    left.removeFromTop(5);
 
     osRowArea = left.removeFromTop(QMUI::kCtrlH);
     {
@@ -364,14 +364,14 @@ void ConfigPanel::paint(juce::Graphics& g)
         auto r = infoArea;
         g.setColour(QMColors::panelLine.withAlpha(0.4f));
         g.fillRect(r.getX(), r.getY(), r.getWidth(), 1);
-        r.removeFromTop(8);
+        r.removeFromTop(6);
 
         g.setColour(QMColors::text.withAlpha(0.85f));
         g.setFont(juce::Font(juce::FontOptions(12.0f, juce::Font::bold)));
         g.drawText("Quad-Morph Filter  V" QUADMORPH_VERSION "   /   OTODESK",
                    r.getX(), r.getY(), r.getWidth(), 14, juce::Justification::centredLeft, false);
 
-        r.removeFromTop(16);
+        r.removeFromTop(15);
         g.setColour(QMColors::textDim.withAlpha(0.8f));
         g.setFont(juce::Font(juce::FontOptions(10.0f)));
         g.drawText("28 filter models  /  ADAA1 clipper + true-peak limiter  /  5 LFOs  /  envelope follower",

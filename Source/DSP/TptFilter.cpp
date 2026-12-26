@@ -151,12 +151,12 @@ void TptFilter::reset()
     // Per-channel
     for (int ch = 0; ch < 2; ++ch) {
         state.rmsIn[ch] = 0.0f; state.rmsOut[ch] = 0.0f; state.agcGain[ch] = 1.0f;
-        state.srrPhase[ch] = 0.0f; state.srrHeld[ch] = 0.0f;
+        state.srrPhase[ch] = 0.0f; state.srrHeld[ch] = 0.0f; state.srrPrevHeld[ch] = 0.0f;
         state.ap_out_prev[ch] = 0.0f;
         state.lpgEnv[ch] = 0.0f; state.bodePhase[ch] = 0.0f;
         state.bodeOutPrev[ch] = 0.0f;
         state.hilbertDelayA[ch] = 0.0f;
-        for (int f = 0; f < 3; ++f) { state.form_s1[f][ch] = 0.0f; state.form_s2[f][ch] = 0.0f; }
+        for (int f = 0; f < 4; ++f) { state.form_s1[f][ch] = 0.0f; state.form_s2[f][ch] = 0.0f; }
         for (int b = 0; b < TptFilterState::numModalBands; ++b) {
             state.modal_s1[b][ch] = 0.0f; state.modal_s2[b][ch] = 0.0f;
         }
@@ -222,12 +222,9 @@ void TptFilter::setResonance(float newResonance)
 
 void TptFilter::setType(int newType)
 {
-    state.filterType = newType;
-    // Model 11 (Phase Shift): filterType がスプレッドパターンを決定するため、
-    // Type 変更時に updateCoefficients の早期 return を無効化して
-    // updateCoeffs (kilo_g/R/h の再計算) を強制する。
-    if (state.filterModel == 11)
+    if (state.filterType != newType && (state.filterModel == 5 || state.filterModel == 11))
         lastCutoff = -1.0f;
+    state.filterType = newType;
 }
 
 void TptFilter::setSlope(int index)
@@ -431,9 +428,9 @@ void TptFilter::updateCoefficients()
         state.g = std::tan(wd);
         state.ladderG = state.g / (1.0f + state.g);
 
-        if (m == 0)
+        if (m == 0 || m == 3)
         {
-            // Model 0 (Clean SVF): 低 Res 時の過度な過減衰を防ぎ、Type 0 (LP) では
+            // Model 0 (Clean SVF) / Model 3 (SEM): 低 Res 時の過減衰を防ぎ、Type 0 (LP) では
             // Vicanek-TPT マッチド LP 補正でナイキスト付近のクランピングを解消する。
             const float floorQ = (state.currentStages > 1) ? 0.5f : 0.35f;
             const float adjRes = std::max(floorQ, currentRes * state.scalerSVF);
@@ -454,7 +451,7 @@ void TptFilter::updateCoefficients()
             }
             state.h = 1.0f / (1.0f + 2.0f * state.R * state.g + state.g * state.g);
         }
-        else if (m == 3 || m == 4 || m == 6 || m == 7 || m == 9 ||
+        else if (m == 4 || m == 6 || m == 7 || m == 9 ||
                  m == 14 || m == 16 || m == 21 || m == 23 || m == 26 || m == 27)
         {
             float adjRes = currentRes * ((m != 7 && m != 14 && m != 21) ? state.scalerSVF : 1.0f);
@@ -475,7 +472,8 @@ void TptFilter::updateCoefficients()
         // updateCoefficients()（係数変化時のみ呼ばれる）でここで一度だけ計算する。
         if (m == 4)
         {
-            float bits = juce::jmap(currentRes, 0.1f, 10.0f, 16.0f, 2.0f);
+            // V1.5.3 (4-B): lower bit floor raised 2 -> 3 bits so tails stay musical.
+            float bits = juce::jmap(currentRes, 0.1f, 10.0f, 16.0f, 3.0f);
             state.srrBitSteps = std::pow(2.0f, bits);
         }
         else if (m == 1 || m == 12 || m == 13 || m == 15)
@@ -506,18 +504,37 @@ float TptFilter::processSample(int ch, float x)
         comp = 1.0f + state.currentResVal * 0.15f;
     x *= comp;
 
-    // ===== Bitcrush / SRR: 前処理 =====
+    // ===== Bitcrush / SRR (V1.5.3: TPDF dither + soft clock-edge interpolation) =====
     if (m == 4)
     {
-        float phaseInc = state.currentCutoffVal / (float)state.sampleRate;
+        auto nextUnit = [](uint32_t& rng) noexcept -> float
+        {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            return static_cast<float>(rng & 0x00FFFFFFu) * (1.0f / 16777216.0f);
+        };
+
+        const float phaseInc = state.currentCutoffVal / static_cast<float>(state.sampleRate);
         state.srrPhase[ch] += phaseInc;
         if (state.srrPhase[ch] >= 1.0f)
         {
+            state.srrPrevHeld[ch] = state.srrHeld[ch];
             state.srrPhase[ch] -= std::floor(state.srrPhase[ch]);
-            // srrBitSteps は updateCoefficients() で事前計算済み（std::pow をここで呼ばない）
-            state.srrHeld[ch] = std::round(x * state.srrBitSteps) / state.srrBitSteps;
+            // TPDF dither in [-1, +1] LSB (std 2-LSB peak-to-peak decorrelated dither)
+            const float dither = nextUnit(state.noiseRng[ch]) - nextUnit(state.noiseRng[ch]);
+            state.srrHeld[ch] = std::round(x * state.srrBitSteps + dither) / state.srrBitSteps;
         }
-        x = state.srrHeld[ch];
+        // Soft clock-edge transition on the wrap sample (reduces harsh non-integer jitter)
+        if (state.srrPhase[ch] < phaseInc && phaseInc > 1.0e-6f)
+        {
+            const float alpha = juce::jlimit(0.0f, 1.0f, state.srrPhase[ch] / phaseInc);
+            x = state.srrPrevHeld[ch] + alpha * (state.srrHeld[ch] - state.srrPrevHeld[ch]);
+        }
+        else
+        {
+            x = state.srrHeld[ch];
+        }
     }
 
     // ===== RMS 入力 (SR 依存係数: prepare() で計算済み) =====
