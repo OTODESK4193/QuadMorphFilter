@@ -192,6 +192,9 @@ private:
     };
 
     void cacheParameterPointers();
+    int  computeAlignedOsFactor(int osMode, bool enA, bool enB, bool enC, bool enD,
+                                int modelA, int modelB, int modelC, int modelD) const noexcept;
+    void applyDryDelay(int numChannels, int numSamples, int delaySamples) noexcept;
 
     std::array<FilterParamPtrs, 4> fp;                  // A / B / C / D
     GlobalParamPtrs                gp;
@@ -212,6 +215,11 @@ private:
 
     std::array<juce::AudioBuffer<float>, 4> filterBuffers;
     juce::AudioBuffer<float> dryBuffer;
+
+    // 整数サンプル遅延バッファ（OS レイテンシ分だけ dryBuffer を整列）
+    std::array<std::vector<float>, 2> dryDelayBuf;
+    int dryDelayMask = 0;
+    int dryDelayWriteIdx = 0;
 
     float currentGainReduction[2] = { 1.0f, 1.0f };
 

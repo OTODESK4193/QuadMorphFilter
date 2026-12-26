@@ -19,7 +19,7 @@ namespace TptFilter_AnalogEmulation
         // Cutoff: 20Hz〜20kHz を 0〜4 にマップして5母音間を連続補間
         //   idx=0:a(father), 1:i(see), 2:u(too), 3:e(met), 4:o(go)
         // Res: フォルマントのQ（バンド幅）。小→ブロード(声っぽい), 大→シャープ(鋭い)
-        //   Q = 2.3 + res*3.0  →  range Q≈2.3(res=0.1) 〜 32(res=10)
+        //   Q = 2.0 + res*3.0  →  range Q≈2.3(res=0.1) 〜 32(res=10)
         //   Q < 2 だと母音特徴が消えるため下限を設ける
         if (st.filterModel == 5)
         {

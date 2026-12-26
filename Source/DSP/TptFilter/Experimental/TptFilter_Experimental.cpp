@@ -131,23 +131,25 @@ namespace TptFilter_Experimental
         //      DC ゲイン = 1.0、tanh 不要、完全安定
         // ──────────────────────────────────────────────────────────
         static constexpr float delayRatios[4] = { 1.0f, 1.313f, 1.637f, 1.911f };
+        const int fdnSize = st.fdnBufSize;
+        if (fdnSize < 2)
+            return dry;
+        const int kMask = st.fdnBufMask;
+        const float maxDelay = static_cast<float>(fdnSize - 1);
         const float baseSamples = (base_ms / 1000.0f) * (float)st.sampleRate;
 
         float d_out[4];
         for (int i = 0; i < 4; ++i)
         {
             // 遅延ライン読み出し (Thiran allpass 補間)
-            const float delaySamples = juce::jlimit(1.0f,
-                                                    static_cast<float>(TptFilterState::kFdnBufSize - 1),
-                                                    baseSamples * delayRatios[i]);
+            const float delaySamples = juce::jlimit(1.0f, maxDelay, baseSamples * delayRatios[i]);
             const int   dInt  = (int)delaySamples;
             const float dFrac = delaySamples - (float)dInt;
-            const int kMask = TptFilterState::kFdnBufSize - 1;
+            const float* line = st.fdnLinePtr(i, ch);
             const int r1 = (st.fdnWriteIdx[i][ch] - dInt) & kMask;
             const int r2 = (r1 - 1) & kMask;
             const float eta = (1.0f - dFrac) / (1.0f + dFrac);
-            float delayed = st.fdnBuffer[i][ch][r2]
-                          + eta * (st.fdnBuffer[i][ch][r1] - st.fdn_ap_state[i][ch]);
+            float delayed = line[r2] + eta * (line[r1] - st.fdn_ap_state[i][ch]);
             st.fdn_ap_state[i][ch] = delayed;
 
             // Per-delay LP ダンピング (高周波吸収)
@@ -164,21 +166,19 @@ namespace TptFilter_Experimental
 
         // フィードバック書き込み (Jot 正規化: input × (1-fb))
         const float input_gain = 1.0f - fb;
-        st.fdnBuffer[0][ch][st.fdnWriteIdx[0][ch]] = pre_in * input_gain + m0 * fb;
-        st.fdnBuffer[1][ch][st.fdnWriteIdx[1][ch]] = pre_in * input_gain + m1 * fb;
-        st.fdnBuffer[2][ch][st.fdnWriteIdx[2][ch]] = pre_in * input_gain + m2 * fb;
-        st.fdnBuffer[3][ch][st.fdnWriteIdx[3][ch]] = pre_in * input_gain + m3 * fb;
+        st.fdnLinePtr(0, ch)[st.fdnWriteIdx[0][ch]] = pre_in * input_gain + m0 * fb;
+        st.fdnLinePtr(1, ch)[st.fdnWriteIdx[1][ch]] = pre_in * input_gain + m1 * fb;
+        st.fdnLinePtr(2, ch)[st.fdnWriteIdx[2][ch]] = pre_in * input_gain + m2 * fb;
+        st.fdnLinePtr(3, ch)[st.fdnWriteIdx[3][ch]] = pre_in * input_gain + m3 * fb;
 
-        const int kMaskW = TptFilterState::kFdnBufSize - 1;
         for (int s = 0; s < 4; ++s)
-            st.fdnWriteIdx[s][ch] = (st.fdnWriteIdx[s][ch] + 1) & kMaskW;
+            st.fdnWriteIdx[s][ch] = (st.fdnWriteIdx[s][ch] + 1) & kMask;
 
         // ──────────────────────────────────────────────────────────
         // 4. 出力ミックス
-        //    全 Hadamard 出力の平均 → 単一出力 m0 より滑らかで密な応答
-        //    ドライ + ウェット: AGC (processSample 末尾) が RMS を正規化
+        //    全 4 遅延ライン出力の平均（m0+m1+m2+m3 は 2*d_out[0] に縮退するため d_out を直接加算）
         // ──────────────────────────────────────────────────────────
-        const float reverb_out = (m0 + m1 + m2 + m3) * 0.25f;
+        const float reverb_out = (d_out[0] + d_out[1] + d_out[2] + d_out[3]) * 0.25f;
 
         // ドライ 50% + リバーブ: プラグイン全体の Dry/Wet でさらに調整可能
         return dry * 0.5f + reverb_out;

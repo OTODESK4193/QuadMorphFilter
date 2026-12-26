@@ -5,20 +5,18 @@
 #include "TptFilter.h"
 #include <cmath>
 #include <algorithm>
-// TptFilter.cpp の先頭（他の #include の後）に一時的に追加して確認
-#include <xsimd/xsimd.hpp>
 
 // ==========================================
 // Constructor
 // ==========================================
 TptFilter::TptFilter()
 {
-    cutoff.reset(state.sampleRate, 0.01);
-    resonance.reset(state.sampleRate, 0.01);
-    cutoff.setCurrentAndTargetValue(1000.0f);
-    resonance.setCurrentAndTargetValue(0.707f);
-    state.dpCoeffs.resize(8);
-    state.zplaneCoeffs.resize(7);
+    targetCutoff = 1000.0f;
+    targetRes = 0.707f;
+    lastRes = 0.707f;
+    state.smoothedDigitalCutoff = 1000.0f;
+    state.currentCutoffVal = 1000.0f;
+    state.currentResVal = 0.707f;
 }
 
 // ==========================================
@@ -29,22 +27,31 @@ void TptFilter::prepare(double newSampleRate, int samplesPerBlock, int numChanne
     state.sampleRate = newSampleRate;
     maxChannels = juce::jmin(numChannels, 2);
 
-    cutoff.reset(state.sampleRate, 0.01);
-    resonance.reset(state.sampleRate, 0.01);
-    state.smoothedDigitalCutoff = cutoff.getCurrentValue();
+    state.smoothedDigitalCutoff = targetCutoff;
+    state.currentCutoffVal = targetCutoff;
+    lastRes = targetRes;
+    state.currentResVal = targetRes;
+
+    // ===== FDN バッファの動的事前確保 (OS 4x 最大時にも対応) =====
+    // Cave (120ms) x 遅延比最大 1.911 x (host SR * 4) を収容できる最小の 2 の冪乗。
+    const double maxEffectiveRate = newSampleRate * 4.0;
+    const int neededSamples = static_cast<int>(std::ceil(maxEffectiveRate * TptFilterState::kFdnMaxDelaySec)) + 16;
+    int newFdnSize = TptFilterState::kMinFdnBufSize;
+    while (newFdnSize < neededSamples)
+        newFdnSize <<= 1;
+
+    state.fdnBufSize = newFdnSize;
+    state.fdnBufMask = newFdnSize - 1;
+    state.fdnBuffer.assign(static_cast<size_t>(4 * 2 * newFdnSize), 0.0f);
 
     // ===== SR 依存タイムコンスタント係数の初期化 =====
-    // OS 無効時のレートで初期化する。OS 有効時は process() 側で再計算される。
-    lastCoeffRate = 0.0;          // 強制的に再計算させる
+    lastCoeffRate = 0.0;
     updateRateDependentCoeffs(newSampleRate);
 
-    // ===== オーバーサンプラーの事前生成 =====
-    // 2x と 4x の両方をここで作り切ってしまう。以降 processBlock 側は
-    // ポインタを選び直すだけになり、オーディオスレッドでの確保が消える。
-    // prepare() はメッセージ／準備スレッドで走るため確保して問題ない。
+    // ===== オーバーサンプラーの事前生成 (整数レイテンシ有効) =====
     using Osl = juce::dsp::Oversampling<float>;
-    os2x = std::make_unique<Osl>(maxChannels, 1, Osl::filterHalfBandPolyphaseIIR, true);
-    os4x = std::make_unique<Osl>(maxChannels, 2, Osl::filterHalfBandPolyphaseIIR, true);
+    os2x = std::make_unique<Osl>(maxChannels, 1, Osl::filterHalfBandPolyphaseIIR, true, true);
+    os4x = std::make_unique<Osl>(maxChannels, 2, Osl::filterHalfBandPolyphaseIIR, true, true);
 
     os2x->initProcessing(static_cast<size_t>(samplesPerBlock));
     os4x->initProcessing(static_cast<size_t>(samplesPerBlock));
@@ -104,11 +111,13 @@ void TptFilter::reset()
         }
 
     // Phased Array 拡張分 (stage 8〜15) のクリア
-    // pa_s を [16][2] に拡張したが上のループは stage<8 まで。
-    // 残り 8 スロットを明示的にゼロ初期化してゴミデータを防ぐ。
     for (int stage = 8; stage < 16; ++stage)
         for (int ch = 0; ch < 2; ++ch)
             state.pa_s[stage][ch] = 0.0f;
+
+    for (int stage = 0; stage < 16; ++stage)
+        for (int ch = 0; ch < 2; ++ch)
+            state.pa_out_prev[stage][ch] = 0.0f;
 
     // Phaser / Kilo
     for (int stage = 0; stage < 16; ++stage)
@@ -126,12 +135,12 @@ void TptFilter::reset()
     }
 
     // FDN Reverb
+    std::fill(state.fdnBuffer.begin(), state.fdnBuffer.end(), 0.0f);
     for (int s = 0; s < 4; ++s)
         for (int ch = 0; ch < 2; ++ch) {
-            state.fdnWriteIdx[s][ch] = 0; state.fdn_ap_state[s][ch] = 0.0f;
+            state.fdnWriteIdx[s][ch] = 0;
+            state.fdn_ap_state[s][ch] = 0.0f;
             state.fdnLpState[s][ch] = 0.0f;
-            std::fill(std::begin(state.fdnBuffer[s][ch]),
-                      std::end  (state.fdnBuffer[s][ch]), 0.0f);
         }
 
     // Per-channel
@@ -141,46 +150,40 @@ void TptFilter::reset()
         state.ap_out_prev[ch] = 0.0f;
         state.lpgEnv[ch] = 0.0f; state.bodePhase[ch] = 0.0f;
         state.bodeOutPrev[ch] = 0.0f;
+        state.hilbertDelayA[ch] = 0.0f;
         for (int f = 0; f < 3; ++f) { state.form_s1[f][ch] = 0.0f; state.form_s2[f][ch] = 0.0f; }
         for (int b = 0; b < TptFilterState::numModalBands; ++b) {
             state.modal_s1[b][ch] = 0.0f; state.modal_s2[b][ch] = 0.0f;
         }
         for (int h = 0; h < 4; ++h) {
-            state.hilbertStateA[h][ch] = 0.0f; state.hilbertStateB[h][ch] = 0.0f;
+            state.hilbertAx1[h][ch] = 0.0f; state.hilbertAx2[h][ch] = 0.0f;
+            state.hilbertAy1[h][ch] = 0.0f; state.hilbertAy2[h][ch] = 0.0f;
+            state.hilbertBx1[h][ch] = 0.0f; state.hilbertBx2[h][ch] = 0.0f;
+            state.hilbertBy1[h][ch] = 0.0f; state.hilbertBy2[h][ch] = 0.0f;
         }
-        // ===== Nyquist Anti-alias: 最大8段分クリア =====
+        // Nyquist Anti-alias: 最大8段分クリア
         for (int a = 0; a < 8; ++a) {
             state.aa_s1[a][ch] = 0.0f;
             state.aa_s2[a][ch] = 0.0f;
         }
 
-        // ===== 既存コード =====
         state.diodeHpfS[ch] = 0.0f;
-
-        // ===== 【新規追加】=====
         state.diodePrevY4[ch] = 0.0f;
+    }
 
-        // ===== 既存コード（続き）=====
-    }  // for (int ch...)
-
-    // ===== Wavefolder ADAA (Model 9) =====
-    // wf_F_z1 の正しい初期値は -cos(0) = -1.0。
-    // ゼロ初期化（= {}）では誤りで、最初のサンプルで差分商が誤った値になりクリックが発生する。
+    // Wavefolder ADAA (Model 9): wf_F_z1 の厳密な初期値は -cos(0) = -1.0
     for (int s = 0; s < 8; ++s)
         for (int c = 0; c < 2; ++c) {
             state.wf_x_z1[s][c] = 0.0;
-            state.wf_F_z1[s][c] = -1.0;  // -cos(0) = -1.0
+            state.wf_F_z1[s][c] = -1.0;
         }
 
-    // lastCutoff = -1.0f は「強制再計算」のセンチネルとして安全に使える。
-    // しかし lastRes = -1.0f はスムージング計算に直接使われるため危険:
-    //   currentRes = lastRes + coef*(target - lastRes) → 初回に負値になる
-    //   → R = 1/(2 * negative) < 0 → SVF が正帰還発散 → state が inf になり
-    //   PluginDoctor 等の線形解析ツールに「カーブなし」として見える。
-    // 修正: lastRes は resonance の現在値（常に正）で初期化する。
+    // lastCutoff = -1.0f は強制再計算センチネル。lastRes は常に正値で初期化する。
     lastCutoff = -1.0f;
-    lastRes = resonance.getCurrentValue();
-    state.smoothedDigitalCutoff = cutoff.getCurrentValue();
+    lastRes = targetRes;
+    state.smoothedDigitalCutoff = targetCutoff;
+    state.currentCutoffVal = targetCutoff;
+    state.currentResVal = targetRes;
 
     // 事前生成した両方をクリアしておく（切替時に古い状態が残らないように）
     if (os2x != nullptr) os2x->reset();
@@ -198,18 +201,18 @@ void TptFilter::setModel(int newModel)
     // Auto モードではモデルごとに最適な OS ファクターへ切り替える。
     // 【V1.1.0】以前はここで rebuildOversampler() が走り、Model を回すたびに
     // オーディオスレッドで確保と解放が発生していた。現在は選択のみ。
-    if (osMode == 1)
+    if (osMode == 1 && !osFactorForced)
         selectOsFactor(getAutoOsFactor(newModel));
 }
 
 void TptFilter::setCutoff(float newCutoff)
 {
-    cutoff.setTargetValue(juce::jlimit(20.0f, 20000.0f, newCutoff));
+    targetCutoff = juce::jlimit(20.0f, 20000.0f, newCutoff);
 }
 
 void TptFilter::setResonance(float newResonance)
 {
-    resonance.setTargetValue(juce::jmax(0.1f, newResonance));
+    targetRes = juce::jmax(0.1f, newResonance);
 }
 
 void TptFilter::setType(int newType)
@@ -314,8 +317,6 @@ void TptFilter::setSlope(int index)
         ? std::pow(0.6f, std::log2((float)state.currentStages)) : 1.0f;
     state.scalerMoog = (state.currentStages > 1)
         ? std::pow(0.7f, std::log2((float)state.currentStages)) : 1.0f;
-    state.scalerDiode = (state.currentStages > 1)
-        ? std::pow(0.7f, std::log2((float)state.currentStages)) : 1.0f;
     lastCutoff = -1.0f;
 }
 
@@ -325,6 +326,7 @@ void TptFilter::setSlope(int index)
 void TptFilter::setOsMode(int mode)
 {
     mode = juce::jlimit(0, 3, mode);
+    osFactorForced = false;
     if (mode == osMode) return;
     osMode = mode;
     int newFactor = 0;
@@ -335,6 +337,12 @@ void TptFilter::setOsMode(int mode)
     case 3: newFactor = 2;                                       break;
     }
     selectOsFactor(newFactor);
+}
+
+void TptFilter::setForcedOsFactor(int factor)
+{
+    osFactorForced = true;
+    selectOsFactor(factor);
 }
 
 // ==========================================
@@ -359,10 +367,26 @@ void TptFilter::selectOsFactor(int newFactor)
 int TptFilter::getOsLatencySamples() const
 {
     auto* os = activeOversampler();
-    return (os != nullptr) ? static_cast<int>(os->getLatencyInSamples()) : 0;
+    return (os != nullptr) ? juce::roundToInt(os->getLatencyInSamples()) : 0;
 }
 
-int TptFilter::getAutoOsFactor(int m) const
+float TptFilter::getExactOsLatencySamples() const
+{
+    auto* os = activeOversampler();
+    return (os != nullptr) ? os->getLatencyInSamples() : 0.0f;
+}
+
+int TptFilter::getOsLatencySamplesForFactor(int factor) const
+{
+    switch (factor)
+    {
+    case 1:  return (os2x != nullptr) ? juce::roundToInt(os2x->getLatencyInSamples()) : 0;
+    case 2:  return (os4x != nullptr) ? juce::roundToInt(os4x->getLatencyInSamples()) : 0;
+    default: return 0;
+    }
+}
+
+int TptFilter::getAutoOsFactor(int m) noexcept
 {
     if (m == 9) return 2;
     if (m == 1 || m == 2 || m == 3 || m == 4 || m == 6 || m == 7 ||
@@ -373,9 +397,6 @@ int TptFilter::getAutoOsFactor(int m) const
 
 void TptFilter::updateCoefficients()
 {
-    float targetCutoff = cutoff.getTargetValue();
-    float targetRes = resonance.getTargetValue();
-
     float smoothCoef = 1.0f - std::exp(-1.0f / (0.01f * (state.sampleRate / 16.0f)));
     state.smoothedDigitalCutoff += smoothCoef * (targetCutoff - state.smoothedDigitalCutoff);
     float currentRes = lastRes + smoothCoef * (targetRes - lastRes);
@@ -384,7 +405,7 @@ void TptFilter::updateCoefficients()
         std::abs(currentRes - lastRes) < 0.001f)
         return;
 
-    state.currentCutoffVal = cutoff.getCurrentValue();
+    state.currentCutoffVal = state.smoothedDigitalCutoff;
     state.currentResVal = currentRes;
 
     const int m = state.filterModel;
@@ -445,16 +466,12 @@ float TptFilter::processSample(int ch, float x)
 {
     const int m = state.filterModel;
 
-    state.currentCutoffVal = cutoff.getCurrentValue();
-
-
     // ===== 共通前処理: comp =====
     float comp = 1.0f;
     if (m == 0 || m == 4 || m == 5 || m == 6 || m == 9 || m == 11 || m == 16 || m == 26)
         comp = 1.0f + state.currentResVal * 0.1f;
     else if (m == 1 || m == 12 || m == 13 || m == 15)
         comp = 1.0f + 0.5f * state.ladderRes;
-    // 修正後
     else if (m == 2) {
         float k_max = 4.2f;
         if (state.slopeIdx == 1) k_max = 4.6f;
@@ -502,7 +519,6 @@ float TptFilter::processSample(int ch, float x)
         out = x;
 
     // ===== RMS 出力 + AGC =====
-// ===== ここから processSample の末尾全体を置き換え =====
     state.rmsOut[ch] += state.rmsCoef * ((out * out) - state.rmsOut[ch]);
 
     float targetGain = 1.0f;
@@ -545,7 +561,7 @@ float TptFilter::processSample(int ch, float x)
         }
     }
     return out * finalGain;
-}  // processSample の閉じ括弧
+}
 
 
    // ==========================================
@@ -600,309 +616,3 @@ void TptFilter::process(juce::AudioBuffer<float>& buffer)
     lastCutoff = -1.0f;
     oversampler->processSamplesDown(block);
 }
-
-// ==========================================
-// getMagnitudeForFrequency（変更なし・state経由に更新）
-// ==========================================
-float TptFilter::getMagnitudeForFrequency(float frequency) const
-{
-    float fc = cutoff.getCurrentValue();
-    float res = resonance.getCurrentValue();
-    float w = frequency / juce::jlimit(20.0f, 20000.0f, fc);
-    float w2 = w * w;
-    float mag = 1.0f;
-    const int m = state.filterModel;
-
-    if (m == 0 || m == 3 || m == 4 || m == 9 || m == 14 || m == 16) {
-        float adjustedRes = res * ((m != 14) ? state.scalerSVF : 1.0f);
-        float d = 1.0f / juce::jlimit(0.1f, 10.0f, adjustedRes);
-        float den = std::sqrt(std::pow(1.0f - w2, 2.0f) + std::pow(w * d, 2.0f));
-        mag = 1.0f / den;
-        if (state.filterType == 1) mag *= w; else if (state.filterType == 2) mag *= w2;
-        else if (state.filterType == 3) mag *= std::abs(1.0f - w2);
-        return std::pow(mag, state.currentStages);
-    }
-    else if (m >= 17 && m <= 20) {
-        float mag_total = 1.0f;
-        for (int k = 0; k < state.currentStages; ++k) {
-            if (k >= (int)state.dpCoeffs.size()) break;
-            float cur_g = state.dpCoeffs[k].g; float cur_R = state.dpCoeffs[k].R;
-            float stage_fc = std::atan(cur_g) * (float)state.sampleRate / juce::MathConstants<float>::pi;
-            float sw = frequency / juce::jlimit(20.0f, 20000.0f, stage_fc);
-            float sw2 = sw * sw;
-            float den = std::sqrt(std::pow(1.0f - sw2, 2.0f) + std::pow(sw * 2.0f * cur_R, 2.0f));
-            float mm = 1.0f / den;
-            if (m == 20) { mm = std::abs(1.0f - sw2 * 0.5f) / den; }
-            else {
-                if (state.filterType == 1) mm *= sw; else if (state.filterType == 2) mm *= sw2;
-                else if (state.filterType == 3) mm *= std::abs(1.0f - sw2);
-            }
-            mag_total *= mm;
-        }
-        return mag_total;
-    }
-    else if (m == 11) {
-        // Phase Shift: updateCoeffs と同一の4パターン (Type 0-3)
-        static constexpr float randOffsets[16] = {
-             0.000f,  0.618f, -0.382f,  0.854f,
-            -0.146f,  0.472f, -0.764f,  0.236f,
-             0.944f, -0.528f,  0.090f, -0.910f,
-             0.708f, -0.292f,  0.562f, -0.438f
-        };
-        const float spread  = juce::jmap(res, 0.1f, 10.0f, 0.0f, 2.5f);
-        const float q       = 0.5f + (spread * 2.0f);
-        const float d       = 1.0f / q;
-        const float maxSafe = (float)state.sampleRate * 0.45f;
-        float mag_total = 1.0f;
-        for (int k = 0; k < state.currentStages; ++k) {
-            float st_fc = fc;
-            switch (state.filterType) {
-                case 0: { const float off = (state.currentStages > 1) ? ((float)k / (state.currentStages - 1)) * 2.0f - 1.0f : 0.0f;
-                          st_fc = fc + off * fc * spread * 0.5f; break; }
-                case 1: { const float off = (state.currentStages > 1) ? ((float)k / (state.currentStages - 1)) * 2.0f - 1.0f : 0.0f;
-                          st_fc = fc * std::pow(2.0f, off * spread); break; }
-                case 2: { const float sign = (k % 2 == 0) ? 1.0f : -1.0f;
-                          const float magK = (state.currentStages > 1) ? (float)((k/2)+1)/(float)((state.currentStages+1)/2) : 0.0f;
-                          st_fc = fc * std::pow(2.0f, sign * magK * spread); break; }
-                default:{ st_fc = fc * std::pow(2.0f, randOffsets[k % 16] * spread); break; }
-            }
-            st_fc = std::clamp(st_fc, 20.0f, maxSafe);
-            float sw = frequency / st_fc; float sw2 = sw * sw;
-            float den = std::sqrt(std::pow(1.0f - sw2, 2.0f) + std::pow(sw * d, 2.0f));
-            float bp = (1.0f / den) * sw;
-            mag_total *= (1.0f + std::pow(bp, 1.2f) * res * 0.1f);
-        }
-        return mag_total;
-    }
-    else if (m == 10) {
-        // FDN Reverb: SVF プリフィルター × FDN コム応答 (Visualizer と同一ロジック)
-        static constexpr float base_ms_tab[4] = { 20.0f, 60.0f, 120.0f, 30.0f };
-        const float base_ms_g = base_ms_tab[juce::jlimit(0, 3, state.slopeIdx)];
-
-        // SVF プリフィルター
-        const float d_g   = 1.0f / 1.2f;
-        const float den_g = std::sqrt(std::pow(1.0f - w2, 2.0f) + std::pow(w * d_g, 2.0f));
-        float svf_g;
-        if      (state.filterType == 0) svf_g = 1.0f / den_g;
-        else if (state.filterType == 1) svf_g = (w * d_g) / den_g;
-        else if (state.filterType == 2) svf_g = w2 / den_g;
-        else                            svf_g = 1.0f;   // Open: flat
-
-        // FDN コム応答
-        const float fb_g   = juce::jmap(res, 0.1f, 10.0f, 0.0f, 0.98f);
-        const float baseD_g = base_ms_g / 1000.0f;
-        float fdn_total = 0.0f;
-        for (int i = 0; i < 4; ++i) {
-            float wD_g = 2.0f * juce::MathConstants<float>::pi * frequency
-                              * (baseD_g * state.fdnDelayTimes[i]);
-            fdn_total += 1.0f / std::sqrt(juce::jmax(0.001f,
-                1.0f + fb_g*fb_g - 2.0f*fb_g*std::cos(wD_g)));
-        }
-        const float fdn_g = fdn_total * 0.25f;
-
-        return svf_g * (0.6f + fdn_g * 0.4f);
-    }
-
-    // ===== 以下を前回の末尾 "else if (m==5) {" に続けて追加 =====
-
-    else if (m == 5) {
-        float v = juce::jlimit(0.0f, 4.0f,
-            juce::jmap(std::log10(fc), std::log10(20.0f), std::log10(20000.0f), 0.0f, 4.0f));
-        int idx = (int)v; float frac = v - idx; if (idx >= 4) { idx = 3; frac = 1.0f; }
-        float f1[5] = { 730.f,270.f,300.f,530.f,400.f };
-        float f2[5] = { 1090.f,2290.f,870.f,1840.f,840.f };
-        float f3[5] = { 2440.f,3010.f,2240.f,2480.f,2800.f };
-        float f_arr[3] = {
-            f1[idx] + (f1[idx + 1] - f1[idx]) * frac,
-            f2[idx] + (f2[idx + 1] - f2[idx]) * frac,
-            f3[idx] + (f3[idx + 1] - f3[idx]) * frac
-        };
-        float mag_sum = 0.0f; float gains[3] = { 1.0f,0.5f,0.2f };
-        for (int f = 0; f < 3; ++f) {
-            float w_f = frequency / juce::jlimit(20.0f, 20000.0f, f_arr[f]);
-            float d_f = 1.0f / juce::jlimit(0.1f, 10.0f, res);
-            float m_f = 1.0f / std::sqrt(std::pow(1.0f - w_f * w_f, 2.0f) + std::pow(w_f * d_f, 2.0f));
-            if (state.filterType == 1) m_f *= w_f;
-            else if (state.filterType == 2) m_f *= w_f * w_f;
-            else if (state.filterType == 3) m_f *= std::abs(1.0f - w_f * w_f);
-            mag_sum += m_f * gains[f];
-        }
-        return mag_sum;
-    }
-    else if (m == 6) {
-        float delaySamples = (float)state.sampleRate / juce::jlimit(20.0f, 20000.0f, fc);
-        float fb = juce::jmap(res, 0.1f, 10.0f, 0.0f, 0.95f);
-        if (state.filterType == 1 || state.filterType == 3) fb = -fb;
-        float wD = 2.0f * juce::MathConstants<float>::pi * frequency * (delaySamples / (float)state.sampleRate);
-        float mm = (state.filterType == 0 || state.filterType == 1)
-            ? (1.0f / std::sqrt(1.0f + fb * fb - 2.0f * fb * std::cos(wD)))
-            : std::sqrt(1.0f + fb * fb + 2.0f * fb * std::cos(wD));
-        return std::pow(mm, state.currentStages);
-    }
-    else if (m == 7) {
-        float ms_res = juce::jmap(res, 0.1f, 10.0f, 0.0f, 2.5f);
-        float d = 1.0f / (ms_res + 0.1f);
-        float den = std::sqrt(std::pow(1.0f - w2, 2.0f) + std::pow(w * d, 2.0f));
-        mag = 1.0f / den;
-        if (state.filterType == 1) mag *= w;
-        else if (state.filterType == 2) mag *= w2;
-        else if (state.filterType == 3) mag *= std::abs(1.0f - w2);
-        return std::pow(mag, state.currentStages);
-    }
-    else if (m == 8) {
-        float phi = -2.0f * std::atan(frequency / juce::jlimit(20.0f, 20000.0f, fc));
-        float fb = juce::jmap(res, 0.1f, 10.0f, 0.0f, 0.95f);
-        if (state.filterType == 1 || state.filterType == 3) fb = -fb;
-        float c_ap = std::cos(state.currentStages * phi);
-        float s_ap = std::sin(state.currentStages * phi);
-        float den2 = (1.0f - fb * c_ap) * (1.0f - fb * c_ap) + (fb * s_ap) * (fb * s_ap);
-        float rya = (c_ap - fb) / den2;
-        float iya = s_ap / den2;
-        float ro = 0.5f * (1.0f + rya);
-        float io = 0.5f * iya;
-        return std::sqrt(ro * ro + io * io);
-    }
-    else if (m == 21) {
-        float lpgFc = juce::jlimit(20.0f, 15000.0f, 20.0f * std::pow(1000.0f, state.lpgEnv[0]));
-        float d = 1.0f / 0.707f;
-        float w_lpg = frequency / lpgFc;
-        mag = (1.0f / std::sqrt(std::pow(1.0f - w_lpg * w_lpg, 2.0f) + std::pow(w_lpg * d, 2.0f)))
-            * state.lpgEnv[0];
-        return mag;
-    }
-    else if (m == 22) {
-        float inharmonicity = juce::jmap(res, 0.1f, 10.0f, 1.0f, 2.5f);
-        float mag_sum = 0.0f;
-        for (int b = 0; b < TptFilterState::numModalBands; ++b) {
-            float bFreq = std::clamp(fc * std::pow((float)(b + 1), inharmonicity),
-                20.0f, (float)state.sampleRate * 0.45f);
-            float sw = frequency / bFreq;
-            float q = 50.0f / std::sqrt((float)(b + 1));
-            float d = 1.0f / q;
-            mag_sum += (1.0f / std::sqrt(std::pow(1.0f - sw * sw, 2.0f) + std::pow(sw * d, 2.0f)))
-                * sw * (1.0f / std::sqrt((float)(b + 1)));
-        }
-        return mag_sum;
-    }
-    else if (m == 24) {
-        // 対数中心対称 Shift マッピング (DSP と一致)
-        const float logMin_g = std::log10(20.0f);
-        const float logMax_g = std::log10(20000.0f);
-        const float logCtr_g = (logMin_g + logMax_g) * 0.5f;
-        const float logFc_g  = std::log10(juce::jlimit(20.0f, 20000.0f, fc));
-        const float norm_g   = (logFc_g < logCtr_g)
-            ? (logFc_g - logCtr_g) / (logCtr_g - logMin_g)
-            : (logFc_g - logCtr_g) / (logMax_g - logCtr_g);
-        const float shiftHz  = norm_g * 1000.0f;
-        return (std::abs(frequency - (1000.0f + shiftHz)) < 80.0f) ? 6.0f : 1.0f;
-    }
-    else if (m == 25) {
-        // 2D Morph: Type 別 (LP/HP=cascade、BP/Notch=parallel sum)
-        float mag_accum = (state.filterType == 0 || state.filterType == 2) ? 1.0f : 0.0f;
-        for (int k = 0; k < 7; ++k) {
-            if (k >= (int)state.zplaneCoeffs.size()) break;
-            const float cur_g = state.zplaneCoeffs[k].g;
-            const float cur_R = state.zplaneCoeffs[k].R;
-            const float sfc   = std::atan(cur_g) * (float)state.sampleRate
-                                / juce::MathConstants<float>::pi;
-            const float sw    = frequency / juce::jlimit(20.0f, 20000.0f, sfc);
-            const float sw2   = sw * sw;
-            const float d     = 2.0f * cur_R;  // d = 1/Q in this form
-            const float den   = std::sqrt(std::pow(1.0f - sw2, 2.0f) + std::pow(sw * d, 2.0f));
-            if      (state.filterType == 0) mag_accum *= (1.0f / den);
-            else if (state.filterType == 1) mag_accum += (sw * d) / den;   // BP parallel
-            else if (state.filterType == 2) mag_accum *= (sw2 / den);
-            else                            mag_accum += std::abs(1.0f - sw2) / den; // Notch parallel
-        }
-        if (state.filterType == 1 || state.filterType == 3) mag_accum /= 7.0f;
-        return mag_accum;
-    }
-    else if (m == 26) {
-        // Phased Array: Blend/Wet の位相キャンセル応答近似
-        const float phi_g       = -2.0f * std::atan(w);
-        const float totalPhase  = (float)state.currentStages * phi_g;
-        const float depth       = juce::jmap(res, 0.1f, 10.0f, 0.0f, 0.8f);
-        if (state.filterType == 0)  // Blend
-            return (1.0f + depth) * std::abs(std::cos(totalPhase * 0.5f));
-        else                        // Wet (subtractive)
-            return 2.0f * std::abs(std::sin(totalPhase * 0.5f)) * (1.0f + depth);
-    }
-    else if (m == 23) {
-        // Waveguide: コム状共鳴スペクトル（遅延 = SR/fc サンプル）
-        // fb = jmap(res, 0.1→0.99) で DSP と一致
-        float delaySamples = (float)state.sampleRate / juce::jlimit(20.0f, 20000.0f, fc);
-        float fb = juce::jmap(res, 0.1f, 10.0f, 0.0f, 0.99f);
-        float wD = 2.0f * juce::MathConstants<float>::pi * frequency
-                   * (delaySamples / (float)state.sampleRate);
-        float comb_mag = 1.0f / std::sqrt(1.0f + fb * fb - 2.0f * fb * std::cos(wD));
-        // Type 0 (Wet) = コムのみ、Type 1 (Mix) = ドライ50%+コム50%
-        float mm = (state.filterType == 0) ? comb_mag : (0.5f + 0.5f * comb_mag);
-        return std::pow(mm, state.currentStages);
-    }
-    else if (m == 27) {
-        float d = 1.0f / 1.5f;
-        float den = std::sqrt(std::pow(1.0f - w2, 2.0f) + std::pow(w * d, 2.0f));
-        return std::pow(1.0f / den, 4.0f);
-    }
-
-
-    // ===== 【置き換え後】=====
-    else {
-        // 8Hz HPF補正（TB-303用）
-        auto hpfCorr = [](float f) -> float {
-            return (f / 8.0f) / std::sqrt(1.0f + std::pow(f / 8.0f, 2.0f));
-            };
-        if (m == 2) {
-            // TB-303: Phi function でアクセントモード別カットオフシフト
-            // Off=1.00x, Low=1.21x (+3.2st), High=1.56x (+7.7st)
-            static constexpr float accentPhi[4] = { 1.0f, 1.21f, 1.56f, 1.56f };
-            const float phi    = accentPhi[juce::jlimit(0, 3, state.slopeIdx)];
-            const float fc_eff = juce::jlimit(20.0f, 20000.0f, fc * phi);
-            // k_max per accent mode（PluginDoctor/解析用 — DSP とは別値）
-            // 4.0 未満に揃えることで Stinchcombe ピーク高 = 1/|k-4| が
-            // Off < Low < High の順で正しく増大する。
-            static constexpr float kMaxTab[4] = { 3.5f, 3.7f, 3.85f, 3.85f };
-            const float k_max = kMaxTab[juce::jlimit(0, 3, state.slopeIdx)];
-            float k = juce::jmap(juce::jlimit(0.1f, 10.0f, res), 0.1f, 10.0f, 0.0f, k_max);
-            // Soft clamp (tanh近似)
-            if (k > 3.8f) { const float excess = k - 3.8f; k = 3.8f + excess / (1.0f + excess * 0.6f); }
-            const float w_tb  = frequency / fc_eff;
-            const float w2_tb = w_tb * w_tb;
-            // Stinchcombe formula
-            const float real_p = std::pow(1.0f - w2_tb, 2.0f) - 4.0f * w2_tb + k;
-            const float imag_p = 4.0f * w_tb * (1.0f - w2_tb);
-            const float denom  = std::max(std::sqrt(real_p * real_p + imag_p * imag_p), 0.003f);
-            const float g_loss = 1.0f / (1.0f + k * 0.07f);
-            float mag_tb = (1.0f / denom) * hpfCorr(frequency) * g_loss;
-            return std::min(mag_tb, 1000.0f);
-        }
-        // Moog 系 (1,12,13,15)
-        float r_scale = (m == 13) ? 5.0f : 4.5f;
-        float r_val = juce::jmap(res, 0.1f, 10.0f, 0.0f, r_scale) * state.scalerMoog;
-        if (state.slopeIdx == 0) {
-            float Q_eff = juce::jlimit(0.5f, 15.0f, 0.5f + r_val * 2.5f);
-            float den = std::sqrt(std::pow(1.0f - w2, 2.0f)
-                + std::pow(w / Q_eff, 2.0f));
-            mag = 1.0f / den;
-            if (state.filterType == 1) mag *= w;
-            else if (state.filterType == 2) mag *= w2;
-            else if (state.filterType == 3) mag *= std::abs(1.0f - w2);
-            float peak = (r_val > 2.0f) ? (1.0f + (r_val - 2.0f) * 0.8f) : 1.0f;
-            return std::min(mag * peak, 1000.0f);
-        }
-        else {
-            int cascade = (state.slopeIdx == 1) ? 1 : (state.slopeIdx == 2) ? 2 : 4;
-            float r_sc = r_val * std::pow(0.7f, std::log2((float)cascade));
-            float real_p = std::pow(1.0f - w2, 2.0f) - 4.0f * w2 + r_sc;
-            float imag_p = 4.0f * w * (1.0f - w2);
-            // 【修正】分母をclampして跳ね上がり防止
-            float denom = std::max(std::sqrt(real_p * real_p + imag_p * imag_p),
-                0.005f);
-            mag = std::pow(1.0f / denom, cascade);
-            if (state.filterType == 1) mag *= w2;
-            else if (state.filterType == 2) mag *= w2 * w2;
-            else if (state.filterType == 3) mag *= std::abs(1.0f - w2 * w2);
-            return std::min(mag * (1.0f + 0.5f * r_sc), 1000.0f);
-        }
-        }
-} // getMagnitudeForFrequency の閉じ括弧

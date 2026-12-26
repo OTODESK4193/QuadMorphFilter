@@ -40,7 +40,7 @@ namespace TptFilter_Spectral
 
             for (int k = 0; k < st.currentStages; ++k)
             {
-                float st_fc = fc;
+                float st_fc;
 
                 switch (st.filterType)
                 {
@@ -103,8 +103,8 @@ namespace TptFilter_Spectral
             const float fD[7] = { 80, 120, 200,4000,8000,12000,16000 };
             const float qD[7] = { 3,2,1,1,2,3,4 };
 
-            if ((int)st.zplaneCoeffs.size() < 7)
-                st.zplaneCoeffs.resize(7);
+            static_assert(std::tuple_size_v<decltype(st.zplaneCoeffs)> >= 7,
+                          "zplaneCoeffs must hold at least 7 sections");
 
             for (int k = 0; k < 7; ++k)
             {
@@ -187,20 +187,32 @@ namespace TptFilter_Spectral
             const float fb  = juce::jmap(st.currentResVal, 0.1f, 10.0f, 0.0f, 0.95f);
             const float fb_in = std::tanh(out + fb * st.bodeOutPrev[ch]);
 
-            // ── ヒルベルト変換: 2系列 4段 IIR APF ──
-            float in_A = fb_in, in_B = fb_in;
+            // ── ヒルベルト変換: Niemitalo 2次 IIR APF ペア + A系列 1サンプル遅延 ──
+            // H_i(z) = (a_i^2 - z^-2) / (1 - a_i^2 z^-2)
+            //   => y[n] = a_i^2 * (x[n] + y[n-2]) - x[n-2]
+            // 1サンプル遅延 z^-1 を A 系列へ挿入し、全帯域で ~90° 位相差を確保する。
+            float sA = fb_in;
+            float in_B = fb_in;
             for (int i = 0; i < 4; ++i)
             {
-                float vA = (in_A - st.hilbertStateA[i][ch]) * st.hilbertCoeffsA[i];
-                float outA = vA + st.hilbertStateA[i][ch];
-                st.hilbertStateA[i][ch] = outA + vA;
-                in_A = 2.0f * outA - in_A;
+                const float a2 = st.hilbertCoeffsA[i];
+                const float yA = a2 * (sA + st.hilbertAy2[i][ch]) - st.hilbertAx2[i][ch];
+                st.hilbertAx2[i][ch] = st.hilbertAx1[i][ch];
+                st.hilbertAx1[i][ch] = sA;
+                st.hilbertAy2[i][ch] = st.hilbertAy1[i][ch];
+                st.hilbertAy1[i][ch] = yA;
+                sA = yA;
 
-                float vB = (in_B - st.hilbertStateB[i][ch]) * st.hilbertCoeffsB[i];
-                float outB = vB + st.hilbertStateB[i][ch];
-                st.hilbertStateB[i][ch] = outB + vB;
-                in_B = 2.0f * outB - in_B;
+                const float b2 = st.hilbertCoeffsB[i];
+                const float yB = b2 * (in_B + st.hilbertBy2[i][ch]) - st.hilbertBx2[i][ch];
+                st.hilbertBx2[i][ch] = st.hilbertBx1[i][ch];
+                st.hilbertBx1[i][ch] = in_B;
+                st.hilbertBy2[i][ch] = st.hilbertBy1[i][ch];
+                st.hilbertBy1[i][ch] = yB;
+                in_B = yB;
             }
+            const float in_A = st.hilbertDelayA[ch];
+            st.hilbertDelayA[ch] = sA;
 
             // ── 対数中心対称 Shift マッピング ──
             const float logMin    = std::log10(20.0f);
@@ -226,9 +238,12 @@ namespace TptFilter_Spectral
             const float oscSin = std::sin(st.bodePhase[ch]);
 
             // ── 帯域選択 + フィードバック状態更新 ──
+            // H_A / H_B ≈ -j (A が 90° 遅れ) のため:
+            //   Up   (+shiftHz): A*cos + B*sin
+            //   Down (-shiftHz): A*cos - B*sin
             const float shifted = (st.filterType == 0 || st.filterType == 2)
-                ? (in_A * oscCos - in_B * oscSin)   // Up: 上側帯域
-                : (in_A * oscCos + in_B * oscSin);  // Down: 下側帯域
+                ? (in_A * oscCos + in_B * oscSin)   // Up: 上側帯域 (+shiftHz)
+                : (in_A * oscCos - in_B * oscSin);  // Down: 下側帯域 (-shiftHz)
 
             st.bodeOutPrev[ch] = shifted;  // 次サンプルのフィードバック用に保存
             out = shifted;                  // AGC がレベルを正規化
@@ -321,18 +336,21 @@ namespace TptFilter_Spectral
         // 他モデルとのモーフィング時に音量段差が生じていた。削除して AGC に委ねる。
         else if (m == 26)
         {
+            // ループ外で fb 基準値を事前計算（16 段カスケード時の暴走を避けるため上限 0.55）。
+            const float fbBase = juce::jmap(st.currentResVal, 0.1f, 10.0f, 0.0f, 0.55f);
             float mixedPhase = 0.0f;
             float in_ap = out;
             for (int stage = 0; stage < st.currentStages; ++stage)
             {
-                float fb = juce::jmap(st.currentResVal, 0.1f, 10.0f, 0.0f, 0.8f);
-                if (stage % 2 != 0) fb = -fb;
-                float v = (in_ap - st.pa_s[stage][ch]) * st.ladderG;
-                float lp = v + st.pa_s[stage][ch];
+                const float fb = ((stage & 1) != 0) ? -fbBase : fbBase;
+                const float ap_in = std::tanh(in_ap + fb * st.pa_out_prev[stage][ch]);
+                const float v = (ap_in - st.pa_s[stage][ch]) * st.ladderG;
+                const float lp = v + st.pa_s[stage][ch];
                 st.pa_s[stage][ch] = lp + v;
-                float stage_out = 2.0f * lp - in_ap;
+                const float stage_out = 2.0f * lp - ap_in;
+                st.pa_out_prev[stage][ch] = stage_out;
                 mixedPhase += stage_out * ((float)(stage + 1) / (float)st.currentStages);
-                in_ap = std::tanh(stage_out * 1.1f);
+                in_ap = std::tanh(stage_out);
             }
             // Blend (Type 0): (ドライ + ウェット) × 0.5 → 穏やかな位相干渉（構成的）
             // Wet   (Type 2): ドライ − ウェット → 逆相ミックス → 位相キャンセルでコムノッチ発生

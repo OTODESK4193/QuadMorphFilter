@@ -116,17 +116,6 @@ namespace TptFilter_Ladder
         st.diode_g = std::tan(juce::MathConstants<float>::pi * safeFc / fs);
         st.diode_h = std::tan(juce::MathConstants<float>::pi * 8.0f / fs);
     }
-    // ========================================
-    // 【高精度版】ダイオード特性関数
-    // Koren の近似式を使用
-    // y = tanh(x) で実装済み
-    // ========================================
-    static inline float diodeSat(float x, float strength = 1.0f)
-    {
-        // strength: Accent によって非線形強度を変更
-        // 0.8f (Accent Off) → 1.0f (Low) → 1.2f (High)
-        return std::tanh(x * strength);
-    }
     static float processDiodeLadder(int ch, float x, TptFilterState& st)
     {
         const float g      = st.diode_g;

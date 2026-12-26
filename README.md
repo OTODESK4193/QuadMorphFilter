@@ -1,8 +1,8 @@
 # Quad Morph Filter
 
-![Release](https://img.shields.io/badge/release-v1.1.0-blue)
+![Release](https://img.shields.io/badge/release-v1.5.1-blue)
 ![License](https://img.shields.io/badge/license-AGPLv3-green)
-![JUCE](https://img.shields.io/badge/JUCE-8.0.x-blue)
+![JUCE](https://img.shields.io/badge/JUCE-9.0.4-blue)
 ![Platform](https://img.shields.io/badge/platform-Windows%2064bit-lightgrey)
 ![Downloads](https://img.shields.io/github/downloads/OTODESK4193/QuadMorphFilter/total.svg)
 
@@ -195,7 +195,7 @@ Quad Morph Filter ships with **28 handcrafted filter models**, each optimized fo
 | 13 | SSM 2040 (OB) | Ladder | LP only | 24 dB/oct | Oberheim classic with asymmetric soft clipping |
 | 14 | CS-80 (Yamaha) | SVF | LP/BP/HP/Notch | 24 dB/oct | Legendary polyphonic synth filter |
 | 15 | Jupiter (Roland) | Ladder | LP only | 24 dB/oct | Roland SH-101 / Jupiter-8 diode ladder |
-| 16 | Phased Array | Spectral | LP/BP/HP/Notch | 24 dB/oct | All-pass phasing with stereo width control |
+| 16 | EDP Wasp (CMOS) | SVF | LP/BP/HP/Notch | 24 dB/oct | CMOS inverter-based nonlinear SVF with asymmetric clipping |
 | 17 | Butterworth | DigitalPrecision | LP/BP/HP/Notch | 12/24/48/96 dB/oct | Maximally flat passband response |
 | 18 | Chebyshev | DigitalPrecision | LP/BP/HP/Notch | 12/24/48/96 dB/oct | Controlled passband ripple, sharp transition |
 | 19 | Bessel | DigitalPrecision | LP/BP/HP/Notch | 12/24/48/96 dB/oct | Linear phase response, minimal ringing |
@@ -435,11 +435,11 @@ Comprehensive user manuals covering detailed operation, advanced techniques, and
 
 ### Build Requirements
 
-* **JUCE** 8.0.x — place at `C:/JUCE` or update the path in `CMakeLists.txt`
-* **CMake** 3.24 or higher
-* **Visual Studio** 2022 (MSVC, C++20)
-* **AVX2-capable CPU** (required for SIMD optimizations)
-* **xsimd** 13.0.0 (included in JUCE modules)
+* **JUCE** 9.0.4 — place at `C:/JUCE` or pass `-DJUCE_DIR=<path>`
+* **CMake** 3.24 or higher + **Ninja** (used by `build.ps1`)
+* **Visual Studio** 2022 / 2026 (MSVC, C++20)
+* **AVX2-capable CPU** (`/arch:AVX2` / `-mavx2 -mfma` compile flags)
+* Build & verify: `.\build.ps1 -NoBump -SkipCopy -BuildTests` (stages outputs to `dist\latest\`)
 
 
 ## System Requirements
@@ -487,10 +487,10 @@ Stereo Input (L/R)
     │   └── TptFilter D: Oversampling (2×/4×)       │
     │                                                 │
     ├─► [Parallel Filter Processing]                │
-    │   ├── FilterA_SVF_SIMD (AVX2)                 │
-    │   ├── FilterB (TptFilter dispatcher)          │
-    │   ├── FilterC (TptFilter dispatcher)          │
-    │   └── FilterD (TptFilter dispatcher)          │
+    │   ├── Filter A (TptFilter dispatcher)          │
+    │   ├── Filter B (TptFilter dispatcher)          │
+    │   ├── Filter C (TptFilter dispatcher)          │
+    │   └── Filter D (TptFilter dispatcher)          │
     │                                                 │
     ├─► [4-Filter Weighted Sum]                     │
     │   └── Output = wA×A + wB×B + wC×C + wD×D     │
@@ -511,7 +511,7 @@ Stereo Input (L/R)
 |---|---|
 | **LfoEngine** | 19 waveform generation, tempo sync, recording playback |
 | **TptFilter** | 28-model dispatcher with per-model coefficient management |
-| **FilterA_SVF_SIMD** | AVX2-optimized Clean SVF (4 parallel, 24dB/oct) |
+| **FilterA_SVF_SIMD** | *Retired* (not linked in CMake; kept in tree as reference only; no SIMD intrinsics) |
 | **MorphEngine** | 4-way equal-power blend algorithms |
 | **FilterVisualizer** | Real-time 1024-point frequency response display |
 | **XYPadComponent** | Morph control, LFO tab navigation, Recording grid |
@@ -572,7 +572,7 @@ This software is built using the **JUCE 8** framework. In accordance with JUCE 8
 
 **Target DAW:** Ableton Live 11 / 12
 
-**Framework:** JUCE 8.0.x
+**Framework:** JUCE 9.0.4
 
 **DSP References:**
 - Välimäki & Liski — *"Accurate Cascade Graphic Equalizer"* (2017)

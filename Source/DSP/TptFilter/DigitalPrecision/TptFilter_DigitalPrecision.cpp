@@ -88,8 +88,11 @@ namespace TptFilter_DigitalPrecision
             float sectionFreq = std::clamp(fc * freqScale, 20.0f, maxSafeFreq);
             float sectionWd   = pi * sectionFreq / (float)st.sampleRate;
 
-            if ((int)st.dpCoeffs.size() <= k)
-                st.dpCoeffs.resize(k + 1);
+            if (k >= (int)st.dpCoeffs.size())
+            {
+                jassertfalse;
+                break;
+            }
 
             st.dpCoeffs[k].g = std::tan(sectionWd);
             st.dpCoeffs[k].R = 1.0f / (2.0f * q);

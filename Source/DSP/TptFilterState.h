@@ -5,6 +5,7 @@
 // ==========================================
 #pragma once
 #include <juce_audio_basics/juce_audio_basics.h>
+#include <array>
 #include <vector>
 
 // BiquadCoeffs: DigitalPrecision / Z-Plane で使用
@@ -31,9 +32,8 @@ struct TptFilterState
     float  smoothedDigitalCutoff = 1000.0f;
     float  scalerSVF = 1.0f;
     float  scalerMoog = 1.0f;
-    float  scalerDiode = 1.0f;
 
-    // SmoothedValue のキャッシュ (processSample dispatch 前に更新)
+    // 係数計算用キャッシュ (updateCoefficients / processSample で更新)
     float  currentCutoffVal = 1000.0f;
     float  currentResVal = 0.707f;
 
@@ -113,7 +113,7 @@ struct TptFilterState
     float kilo_s2[16][2] = {};
 
     // ===== Digital Precision =====
-    std::vector<BiquadCoeffs> dpCoeffs;
+    std::array<BiquadCoeffs, 8> dpCoeffs{};
     float dp_s1[8][2] = {};
     float dp_s2[8][2] = {};
 
@@ -135,18 +135,26 @@ struct TptFilterState
     //   いなかった。1 インスタンス当たり 128KB（4 フィルターで 512KB）の死にメモリと
     //   起動毎の無駄なクリアループを削減するため削除。
 
-    // ===== Bode Frequency Shifter =====
+    // ===== Bode Frequency Shifter (Niemitalo 2nd-order halfband allpass pair) =====
+    // a^2 values for H(z) = (a^2 - z^-2) / (1 - a^2 z^-2), with 1-sample delay on chain A.
     float hilbertCoeffsA[4] = { 0.4794008656f, 0.8762184935f, 0.9765975895f, 0.9974992559f };
     float hilbertCoeffsB[4] = { 0.1617584983f, 0.7330289323f, 0.9453497003f, 0.9905991567f };
-    float hilbertStateA[4][2] = {};
-    float hilbertStateB[4][2] = {};
+    float hilbertAx1[4][2] = {};
+    float hilbertAx2[4][2] = {};
+    float hilbertAy1[4][2] = {};
+    float hilbertAy2[4][2] = {};
+    float hilbertBx1[4][2] = {};
+    float hilbertBx2[4][2] = {};
+    float hilbertBy1[4][2] = {};
+    float hilbertBy2[4][2] = {};
+    float hilbertDelayA[2] = {};
     float bodePhase[2] = {};
     // 真のフィードバックループ用: 前サンプルのシフト出力を保持
     // FB増加でシフトが累積し Shepard Tone 的金属質サウンドを生む
     float bodeOutPrev[2] = {};
 
     // ===== Z-Plane 2D Morph =====
-    std::vector<BiquadCoeffs> zplaneCoeffs;
+    std::array<BiquadCoeffs, 7> zplaneCoeffs{};
     float zplane_s1[7][2] = {};
     float zplane_s2[7][2] = {};
     float zp_fc[7] = {};
@@ -154,33 +162,37 @@ struct TptFilterState
 
     // ===== Phased Array =====
     // Model 26: Slope 最大 16 段 (slopeIdx=3) に対応するため 16 段分確保。
-    // 旧サイズ [8][2] では slopeIdx=3 で stage=8〜15 の範囲外書き込みが発生していた。
     float pa_s[16][2] = {};
+    float pa_out_prev[16][2] = {};
 
     // ===== Nyquist Anti-alias =====
     // Model 27: Slope=0→2段, 1→4段, 2→6段, 3→8段 に対応するため8段分確保
     float aa_s1[8][2] = {};
     float aa_s2[8][2] = {};
 
-    // ===== 【既存コード: FDN Reverb ここから】=====
-    //
-    // kFdnBufSize: FDN 遅延バッファの 1 ライン当たりサンプル数。
-    //
-    // 【サイズ根拠】
-    //   Cave プリセット (base_ms=120ms) × 192kHz × 遅延比最大 1.911 で
-    //   必要サンプル数 = 0.120 × 192000 × 1.911 = 44,030 サンプル。
-    //   旧サイズ 16384 では大幅に不足し、Cave/Hall プリセットの残響が
-    //   高 SR で完全に崩壊（サイレントクランプ）していた。
-    //   次の 2 の冪乗 65536 に拡張して 192kHz まで正確に対応する。
-    //   メモリコスト: 4 lines × 2ch × 65536 × 4 bytes = 2.0 MB/インスタンス
-    //   (旧 0.5 MB から +1.5 MB、4 フィルター合計 +6 MB)
-    static constexpr int kFdnBufSize = 65536;
+    // ===== FDN Reverb =====
+    // prepare() で sampleRate * 4 (最大 OS 4x) の Cave プリセット
+    // (120 ms * 1.911) を収容できる最小の 2 の冪乗サイズへ事前確保する。
+    // オーディオコールバック内では一切確保しない。
+    static constexpr int kMinFdnBufSize = 16384;
+    static constexpr float kFdnMaxDelaySec = 0.120f * 1.911f;
 
-    float fdnBuffer[4][2][kFdnBufSize] = {};
-    int   fdnWriteIdx[4][2] = {};      // ← ここは触らない
+    std::vector<float> fdnBuffer;
+    int   fdnBufSize = 0;
+    int   fdnBufMask = 0;
+    int   fdnWriteIdx[4][2] = {};
     float fdn_ap_state[4][2] = {};
     float fdnDelayTimes[4] = { 1.0f, 1.313f, 1.637f, 1.911f };
-    // ===== 【既存コード: FDN Reverb ここまで】=====
+
+    float* fdnLinePtr(int line, int ch) noexcept
+    {
+        return fdnBuffer.data() + static_cast<size_t>((line * 2 + ch) * fdnBufSize);
+    }
+
+    const float* fdnLinePtr(int line, int ch) const noexcept
+    {
+        return fdnBuffer.data() + static_cast<size_t>((line * 2 + ch) * fdnBufSize);
+    }
 
     // ===== FDN Reverb: Per-delay LP ダンピング =====
     // 各遅延ライン内の 1極 LP フィルター状態変数。
@@ -205,17 +217,11 @@ struct TptFilterState
     //
     // Moog (model 1): 入力段 tanh のみ [stage][channel]
     float moogAdaaPrevInput[8][2] = {};
-    //
-    // TB-303 (model 2): 入力段 + 4 ZDF 段の LP 出力 tanh
-    float diodeAdaaPrevInput[2]   = {};   // u_pre  [channel]
-    float diodeAdaaPrevLp[4][2]   = {};   // lp1-4  [stage_idx 0-3][channel]
 
-
-    // ===== 【既存コード: AGC ここから】=====
+    // ===== AGC =====
     float rmsIn[2] = {};
     float rmsOut[2] = {};
     float agcGain[2] = { 1.0f, 1.0f };
-    // ===== 【既存コード: AGC ここまで】=====
 
     // ===== AGC SR 依存係数 =====
     // TptFilter::updateRateDependentCoeffs() で計算、processSample() で使用。

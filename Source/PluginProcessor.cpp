@@ -1,6 +1,5 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
-#include <iostream>
 
 juce::AudioProcessorValueTreeState::ParameterLayout
 QuadMorphFilterAudioProcessor::createParameterLayout()
@@ -297,17 +296,90 @@ void QuadMorphFilterAudioProcessor::prepareToPlay(double sampleRate, int samples
     // 立ち上がるので、再生開始の瞬間にゲインが飛び込むことがない。
     lastWMix.fill(0.0f);
 
-    int maxLatency = 0;
-    maxLatency = std::max(maxLatency, filterA.getOsLatencySamples());
-    maxLatency = std::max(maxLatency, filterB.getOsLatencySamples());
-    maxLatency = std::max(maxLatency, filterC.getOsLatencySamples());
-    maxLatency = std::max(maxLatency, filterD.getOsLatencySamples());
+    // ===== Dry 遅延ライン事前確保 (OS 4x 最大レイテンシを収容する 2 の冪乗) =====
+    const int maxPossibleLat = std::max(filterA.getOsLatencySamplesForFactor(1),
+                                        filterA.getOsLatencySamplesForFactor(2));
+    int dryCap = 256;
+    while (dryCap < maxPossibleLat + 64)
+        dryCap <<= 1;
+    dryDelayMask = dryCap - 1;
+    dryDelayWriteIdx = 0;
+    for (auto& chBuf : dryDelayBuf)
+        chBuf.assign(static_cast<size_t>(dryCap), 0.0f);
+
+    // ===== 初期モデル・OS ファクターの揃い適用 =====
+    filterA.setModel(juce::roundToInt(fp[0].model->load()));
+    filterB.setModel(juce::roundToInt(fp[1].model->load()));
+    filterC.setModel(juce::roundToInt(fp[2].model->load()));
+    filterD.setModel(juce::roundToInt(fp[3].model->load()));
+
+    const int initOsFactor = computeAlignedOsFactor(
+        juce::roundToInt(gp.osMode->load()),
+        fp[0].enable->load() > 0.5f,
+        fp[1].enable->load() > 0.5f,
+        fp[2].enable->load() > 0.5f,
+        fp[3].enable->load() > 0.5f,
+        juce::roundToInt(fp[0].model->load()),
+        juce::roundToInt(fp[1].model->load()),
+        juce::roundToInt(fp[2].model->load()),
+        juce::roundToInt(fp[3].model->load()));
+
+    filterA.setForcedOsFactor(initOsFactor);
+    filterB.setForcedOsFactor(initOsFactor);
+    filterC.setForcedOsFactor(initOsFactor);
+    filterD.setForcedOsFactor(initOsFactor);
+
+    const int initLatency = filterA.getOsLatencySamples();
 
     // prepareToPlay はメッセージ／準備スレッドなのでここは直接通知してよい。
     // 以降の OS 切替による変化は processBlock → timerCallback 経由で反映される。
-    pendingLatencySamples.store(maxLatency, std::memory_order_relaxed);
-    reportedLatencySamples = maxLatency;
-    setLatencySamples(maxLatency);
+    pendingLatencySamples.store(initLatency, std::memory_order_relaxed);
+    reportedLatencySamples = initLatency;
+    setLatencySamples(initLatency);
+}
+
+int QuadMorphFilterAudioProcessor::computeAlignedOsFactor(
+    int osMode, bool enA, bool enB, bool enC, bool enD,
+    int modelA, int modelB, int modelC, int modelD) const noexcept
+{
+    switch (juce::jlimit(0, 3, osMode))
+    {
+    case 0:  return 0;  // Off
+    case 2:  return 1;  // 2x
+    case 3:  return 2;  // 4x
+    default:            // Auto: 有効フィルター中の最大 OS ファクターへ揃える
+    {
+        int factor = 0;
+        if (enA) factor = std::max(factor, TptFilter::getAutoOsFactor(modelA));
+        if (enB) factor = std::max(factor, TptFilter::getAutoOsFactor(modelB));
+        if (enC) factor = std::max(factor, TptFilter::getAutoOsFactor(modelC));
+        if (enD) factor = std::max(factor, TptFilter::getAutoOsFactor(modelD));
+        return factor;
+    }
+    }
+}
+
+void QuadMorphFilterAudioProcessor::applyDryDelay(int numChannels, int numSamples, int delaySamples) noexcept
+{
+    if (dryDelayMask <= 0 || numSamples <= 0)
+        return;
+
+    const int d = juce::jlimit(0, dryDelayMask, delaySamples);
+    int w = dryDelayWriteIdx;
+
+    for (int i = 0; i < numSamples; ++i)
+    {
+        const int r = (w - d) & dryDelayMask;
+        for (int ch = 0; ch < numChannels; ++ch)
+        {
+            float* dryPtr = dryBuffer.getWritePointer(ch);
+            dryDelayBuf[static_cast<size_t>(ch)][static_cast<size_t>(w)] = dryPtr[i];
+            dryPtr[i] = dryDelayBuf[static_cast<size_t>(ch)][static_cast<size_t>(r)];
+        }
+        w = (w + 1) & dryDelayMask;
+    }
+
+    dryDelayWriteIdx = w;
 }
 
 void QuadMorphFilterAudioProcessor::releaseResources() {}
@@ -426,13 +498,37 @@ void QuadMorphFilterAudioProcessor::processBlock(juce::AudioBuffer<float>& buffe
     auto rM = MorphEngine::computeModulation(
         lfoEngine.getPosition(2), lfoEngine.getMod4(2), lfo2_useMod4);
 
+    // ===== 有効フィルター / Solo / モデルを先に確定し、OS ファクターを揃える =====
+    bool enA = fp[0].enable->load() > 0.5f;
+    bool enB = fp[1].enable->load() > 0.5f;
+    bool enC = fp[2].enable->load() > 0.5f;
+    bool enD = fp[3].enable->load() > 0.5f;
+
+    // ミキサーの Solo と同じく Enable より優先する
+    const int soloIdx = soloFilter.load(std::memory_order_relaxed);
+    if (soloIdx >= 0 && soloIdx < 4)
     {
-        int osMode = (int)gp.osMode->load();
-        filterA.setOsMode(osMode);
-        filterB.setOsMode(osMode);
-        filterC.setOsMode(osMode);
-        filterD.setOsMode(osMode);
+        enA = (soloIdx == 0);
+        enB = (soloIdx == 1);
+        enC = (soloIdx == 2);
+        enD = (soloIdx == 3);
     }
+
+    const int enabledCount = (int)enA + (int)enB + (int)enC + (int)enD;
+
+    const int modelA = juce::roundToInt(fp[0].model->load());
+    const int modelB = juce::roundToInt(fp[1].model->load());
+    const int modelC = juce::roundToInt(fp[2].model->load());
+    const int modelD = juce::roundToInt(fp[3].model->load());
+
+    const int targetOsFactor = computeAlignedOsFactor(
+        juce::roundToInt(gp.osMode->load()),
+        enA, enB, enC, enD, modelA, modelB, modelC, modelD);
+
+    filterA.setForcedOsFactor(targetOsFactor);
+    filterB.setForcedOsFactor(targetOsFactor);
+    filterC.setForcedOsFactor(targetOsFactor);
+    filterD.setForcedOsFactor(targetOsFactor);
 
     // ===== Envelope Follower：Attack/Release で平滑化 =====
     float envFollowCutoffNormA = fp[0].cutoff->load();
@@ -550,44 +646,11 @@ void QuadMorphFilterAudioProcessor::processBlock(juce::AudioBuffer<float>& buffe
     updateTpt(filterC, 2);
     updateTpt(filterD, 3);
 
-    // ===== レイテンシ変化の検出 =====
-    // OS ファクターは OS Quality パラメータと、Auto 時のモデル変更で変わる。
-    // ここではアトミックに値を置くだけ（ロック・確保・ホスト通知なし）。
-    // 実際の setLatencySamples() は timerCallback がメッセージスレッドで行う。
-    {
-        int lat = 0;
-        lat = std::max(lat, filterA.getOsLatencySamples());
-        lat = std::max(lat, filterB.getOsLatencySamples());
-        lat = std::max(lat, filterC.getOsLatencySamples());
-        lat = std::max(lat, filterD.getOsLatencySamples());
-        pendingLatencySamples.store(lat, std::memory_order_relaxed);
-    }
-
-    bool enA = fp[0].enable->load() > 0.5f;
-    bool enB = fp[1].enable->load() > 0.5f;
-    bool enC = fp[2].enable->load() > 0.5f;
-    bool enD = fp[3].enable->load() > 0.5f;
-
-    // ===== 【V1.1.0 追加】Solo =====
-    // ミキサーの Solo と同じく Enable より優先する（Enable が off の
-    // フィルターを Solo しても鳴る）。他の 3 つは処理自体を飛ばすので
-    // CPU も下がる。UI スレッドが書く atomic を 1 回読むだけ。
-    const int soloIdx = soloFilter.load(std::memory_order_relaxed);
-    if (soloIdx >= 0 && soloIdx < 4)
-    {
-        enA = (soloIdx == 0);
-        enB = (soloIdx == 1);
-        enC = (soloIdx == 2);
-        enD = (soloIdx == 3);
-    }
-
-    const int enabledCount = (int)enA + (int)enB + (int)enC + (int)enD;
-
-
-    int modelA = (int)fp[0].model->load();
-    int modelB = (int)fp[1].model->load();
-    int modelC = (int)fp[2].model->load();
-    int modelD = (int)fp[3].model->load();
+    // ===== レイテンシ変化の検出 & Dry 信号の整数遅延整列 =====
+    // 全 4 フィルターを同じ OS ファクターへ揃えているため、全員同一の整数遅延になる。
+    const int currentOsLatency = filterA.getOsLatencySamples();
+    pendingLatencySamples.store(currentOsLatency, std::memory_order_relaxed);
+    applyDryDelay(numChannels, numSamples, currentOsLatency);
 
     // 【V1.1.0 削除】旧 svfQuad.processBuffer(buffer, filterBuffers);
     //   svfQuad は 4 インスタンスとも常時 disabled で出力を clear() するだけであり、

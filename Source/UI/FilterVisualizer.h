@@ -22,9 +22,6 @@ public:
 
     void paint(juce::Graphics& g) override;
 
-private:
-    void timerCallback() override { repaint(); }
-
     /** 1 本のフィルターについて、paint 冒頭で読み取った値をまとめて持つ。
         （ピクセルループの中で APVTS を引かないための最適化） */
     struct Snapshot
@@ -38,8 +35,12 @@ private:
         float weight = 0.0f;    // モーフの重み（0..1）
     };
 
-    void   readSnapshots();
     static float magnitudeFor(float freq, const Snapshot& s);
+
+private:
+    void timerCallback() override { repaint(); }
+
+    void   readSnapshots();
 
     // ---- 軸変換 ----
     static float freqToX(float f, juce::Rectangle<float> r) noexcept;
