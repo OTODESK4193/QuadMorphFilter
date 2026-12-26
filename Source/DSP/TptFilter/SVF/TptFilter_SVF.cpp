@@ -121,85 +121,151 @@ namespace TptFilter_SVF
                 else                         out = lp + hp;  // Notch も HP 扱い（LP/HP のみ有効）
             }
         }
-        // ----- Model 6: Comb Filter -----
-        // 遅延時間は smoothedDigitalCutoff を使用してジッパーノイズを防ぐ（Model 23 と同一方針）。
-        // currentCutoffVal（スムージングなし）を使うとカットオフ自動化時にグリッチが発生する。
-        // ループ不変量（delaySamples / dInt / dFrac / eta / fb）はループ外で一度だけ計算する。
+        // ----- Model 6: Comb Filter (V1.5.4: cubic Lagrange FIR + per-type damping) -----
+        // Stateless 3rd-order Lagrange interpolation eliminates IIR allpass modulation clicks
+        // and preserves exact delay D = SR / fc up to high frequencies.
+        //   Type 0 (Warm):  +FB with 4.5 kHz 1-pole LP damping + soft tanh
+        //   Type 1 (Metal): -FB with shallow 14 kHz damping + subtle asymmetric saturation
+        //   Type 2 (Comb):  clean FF +fb
+        //   Type 3 (Phase): clean FF -fb
         else if (m == 6)
         {
-            const float delaySamples = (float)st.sampleRate
-                / juce::jlimit(20.0f, 20000.0f, st.smoothedDigitalCutoff);
-            // dInt はバッファ長を超えないようクランプする。
-            // 通常 SR（〜192kHz）では最大 9,600 サンプルで到達しないが、
-            // 極端な SR でも読み書きインデックスが交差しないことを保証する。
-            const int   dInt  = juce::jmin((int)delaySamples,
-                                           TptFilterState::kCombBufMask - 1);
-            const float dFrac = delaySamples - (float)dInt;
-            const float eta   = (1.0f - dFrac) / (1.0f + dFrac);
+            const float sr = static_cast<float>(st.sampleRate);
+            const float maxDelay = static_cast<float>(TptFilterState::kCombBufMask - 3);
+            const float targetDelay = juce::jlimit(2.0f, maxDelay,
+                sr / juce::jlimit(20.0f, 20000.0f, st.smoothedDigitalCutoff));
+            if (st.combDelaySmoothed[ch] <= 0.0f)
+                st.combDelaySmoothed[ch] = targetDelay;
+            else
+                st.combDelaySmoothed[ch] += st.combDelayCoef * (targetDelay - st.combDelaySmoothed[ch]);
+
+            const float delaySamples = juce::jlimit(2.0f, maxDelay, st.combDelaySmoothed[ch]);
+            const int   dInt = juce::jlimit(2, TptFilterState::kCombBufMask - 3,
+                static_cast<int>(std::floor(delaySamples)));
+            const float mu = delaySamples - static_cast<float>(dInt);
+
+            // 3rd-order Lagrange weights centered at t = 0 -> exact delay dInt + mu
+            const float c_m1 = -mu * (mu - 1.0f) * (mu - 2.0f) * (1.0f / 6.0f);
+            const float c_0  =  (mu + 1.0f) * (mu - 1.0f) * (mu - 2.0f) * 0.5f;
+            const float c_1  = -(mu + 1.0f) * mu * (mu - 2.0f) * 0.5f;
+            const float c_2  =  (mu + 1.0f) * mu * (mu - 1.0f) * (1.0f / 6.0f);
 
             float fb = juce::jmap(st.currentResVal, 0.1f, 10.0f, 0.0f, 0.95f);
             if (st.filterType == 1 || st.filterType == 3) fb = -fb;
 
+            constexpr float kMetalBias = 0.04f;
+            constexpr float kMetalTanhBias = 0.03997868f; // std::tanh(0.04f)
+            const float dampAlpha = (st.filterType == 0) ? st.combDampWarmAlpha : st.combDampMetalAlpha;
+            const float dampOneMinus = 1.0f - dampAlpha;
+
             for (int stage = 0; stage < st.currentStages; ++stage)
             {
-                const int readIdx1 = (st.combWriteIdx[stage][ch] - dInt)
-                                     & TptFilterState::kCombBufMask;
-                const int readIdx2 = (readIdx1 - 1) & TptFilterState::kCombBufMask;
-                const float delayed = st.combBuffer[stage][ch][readIdx2]
-                    + eta * (st.combBuffer[stage][ch][readIdx1]
-                        - st.comb_ap_state[stage][ch]);
-                st.comb_ap_state[stage][ch] = delayed;
+                const int w = st.combWriteIdx[stage][ch];
+                const auto& buf = st.combBuffer[stage][ch];
+                const int r_m1 = (w - (dInt - 1)) & TptFilterState::kCombBufMask;
+                const int r_0  = (w - dInt)       & TptFilterState::kCombBufMask;
+                const int r_1  = (w - (dInt + 1)) & TptFilterState::kCombBufMask;
+                const int r_2  = (w - (dInt + 2)) & TptFilterState::kCombBufMask;
+
+                const float delayed = c_m1 * buf[r_m1] + c_0 * buf[r_0] + c_1 * buf[r_1] + c_2 * buf[r_2];
 
                 float combOut = 0.0f;
-                if (st.filterType == 0 || st.filterType == 1) {
-                    float toBuffer = std::tanh(out + delayed * fb);
-                    st.combBuffer[stage][ch][st.combWriteIdx[stage][ch]] = toBuffer;
+                if (st.filterType == 0 || st.filterType == 1)
+                {
+                    st.combDampState[stage][ch] += dampOneMinus * (delayed - st.combDampState[stage][ch]);
+                    const float fbSig = (st.filterType == 0)
+                        ? st.combDampState[stage][ch]
+                        : (0.75f * delayed + 0.25f * st.combDampState[stage][ch]);
+                    const float sum = out + fbSig * fb;
+                    const float toBuffer = (st.filterType == 0)
+                        ? std::tanh(sum)
+                        : (std::tanh(sum + kMetalBias) - kMetalTanhBias);
+                    st.combBuffer[stage][ch][w] = toBuffer;
                     combOut = toBuffer;
                 }
-                else {
-                    st.combBuffer[stage][ch][st.combWriteIdx[stage][ch]] = out;
+                else
+                {
+                    st.combBuffer[stage][ch][w] = out;
                     combOut = out + delayed * fb;
                 }
-                st.combWriteIdx[stage][ch] =
-                    (st.combWriteIdx[stage][ch] + 1) & TptFilterState::kCombBufMask;
+                st.combWriteIdx[stage][ch] = (w + 1) & TptFilterState::kCombBufMask;
                 out = combOut;
             }
         }
-        // ----- Model 7: MS-20 Screaming -----
-        // DC ブロッカー: 実機 MS-20 フィードバック経路のコンデンサを模倣。
-        // 非対称 tanh（正側1.5×、負側0.8×）が生む DC 成分を各段で遮断し、
-        // 高 Peak 値でも動作点のドリフトが起きないようにする。
-        // α は TptFilter::updateRateDependentCoeffs() が実効サンプルレート
-        // （OS 有効時は OS 後のレート）から exp(-2π·3.5/SR) で算出する。
-        // 旧実装の 0.9995f 固定では 44.1kHz で 3.5Hz だったカットオフが
-        // 192kHz で約 15Hz まで上昇し、低域が痩せていた。
+        // ----- Model 7: MS-20 Korg35 Sallen-Key (V1.5.4: true ZDF-TPT + diode NR) -----
+        // Zavalishin / Pirkle AN-5 topology:
+        //   Two 1-pole TPT LP stages with BP positive feedback v = y1 - y2 and
+        //   zero-centered asymmetric silicon-diode clipping solved via 1D NR.
+        //   Linear prototype: H(s) = {1, s, s^2, 1+s^2} / (s^2 + (2 - k)*s + 1).
+        //   Self-oscillates cleanly at k = 2.0; worst-case F'(v) >= 0.2875 at k = 2.85.
         else if (m == 7)
         {
-            const float DC_ALPHA = st.ms20DcAlpha;
-            float ms_k = juce::jmap(st.currentResVal, 0.1f, 10.0f, 0.0f, 2.5f);
+            const float G = st.g / (1.0f + st.g);
+            const float inv1pg = 1.0f / (1.0f + st.g);
+            const float kMax = (st.currentStages > 1) ? 2.40f : 2.85f;
+            const float ms_k = juce::jmap(juce::jlimit(0.1f, 10.0f, st.currentResVal), 0.1f, 10.0f, 0.0f, kMax);
+            const float A = ms_k * G * (1.0f - G);
+            const float dcAlpha = st.ms20DcAlpha;
+
+            constexpr float kDiodeBias = 0.08f;
+            constexpr float kDiodeTanhBias = 0.07982977f; // std::tanh(0.08f)
+
+            // Deterministic thermal noise seed near self-oscillation (no DC offset)
+            float noise = 0.0f;
+            if (ms_k > 1.95f)
+            {
+                uint32_t& rng = st.noiseRng[ch];
+                rng ^= rng << 13;
+                rng ^= rng >> 17;
+                rng ^= rng << 5;
+                noise = ((static_cast<float>(rng & 0x00FFFFFFu) * (1.0f / 8388608.0f)) - 1.0f) * 2.0e-6f;
+            }
+
             for (int stage = 0; stage < st.currentStages; ++stage)
             {
-                // フィードバック信号の DC 成分を除去してから非対称 tanh を適用
-                const float fb_raw = st.sk_s2[stage][ch] * ms_k;
-                const float fb_blocked = fb_raw
-                    - st.ms20_dc_x1[stage][ch]
-                    + DC_ALPHA * st.ms20_dc_y1[stage][ch];
-                st.ms20_dc_x1[stage][ch] = fb_raw;
-                st.ms20_dc_y1[stage][ch] = fb_blocked;
+                const float xIn = (stage == 0) ? (out + noise) : out;
+                const float S1 = st.sk_s1[stage][ch] * inv1pg;
+                const float S2 = st.sk_s2[stage][ch] * inv1pg;
 
-                float fb = (fb_blocked > 0.0f) ? std::tanh(fb_blocked * 1.5f)
-                                               : std::tanh(fb_blocked * 0.8f);
-                float v1 = (out - fb - st.sk_s1[stage][ch]) * st.g / (1.0f + st.g);
-                float y1 = v1 + st.sk_s1[stage][ch];
-                st.sk_s1[stage][ch] = y1 + v1;
-                float v2 = (y1 - st.sk_s2[stage][ch]) * st.g / (1.0f + st.g);
-                float y2 = v2 + st.sk_s2[stage][ch];
-                st.sk_s2[stage][ch] = y2 + v2;
-                float lp = y2, hp = out - y1, bp = y1 - y2;
-                if (st.filterType == 0) out = lp;
-                else if (st.filterType == 1) out = bp;
-                else if (st.filterType == 2) out = hp;
-                else                         out = lp + hp;
+                const float B = G * (1.0f - G) * xIn + (1.0f - G) * S1 - S2;
+                float v = B / std::max(0.05f, 1.0f - A);
+                float dVal = 0.0f;
+                for (int nr = 0; nr < 6; ++nr)
+                {
+                    const float t = std::tanh(v + kDiodeBias);
+                    dVal = t - kDiodeTanhBias;
+                    const float sech2 = 1.0f - t * t;
+                    const float fVal = v - A * dVal - B;
+                    const float fPrime = 1.0f - A * sech2;
+                    const float dv = std::clamp(fVal / std::max(0.05f, fPrime), -2.0f, 2.0f);
+                    v -= dv;
+                    if (std::abs(dv) < 1.0e-6f)
+                    {
+                        dVal = std::tanh(v + kDiodeBias) - kDiodeTanhBias;
+                        break;
+                    }
+                }
+
+                const float u = xIn + ms_k * dVal;
+                const float y1 = G * u + S1;
+                const float y2 = G * y1 + S2;
+                st.sk_s1[stage][ch] = 2.0f * y1 - st.sk_s1[stage][ch];
+                st.sk_s2[stage][ch] = 2.0f * y2 - st.sk_s2[stage][ch];
+
+                const float lp = y2;
+                const float bp = y1 - y2;
+                const float hp = u - 2.0f * y1 + y2;
+                float rawOut;
+                if (st.filterType == 0)      rawOut = lp;
+                else if (st.filterType == 1) rawOut = bp;
+                else if (st.filterType == 2) rawOut = hp;
+                else                         rawOut = lp + hp;
+
+                // 3.5 Hz DC blocker keeps asymmetric diode bias centered across all types
+                const float blocked = rawOut - st.ms20_dc_x1[stage][ch] + dcAlpha * st.ms20_dc_y1[stage][ch];
+                st.ms20_dc_x1[stage][ch] = rawOut;
+                st.ms20_dc_y1[stage][ch] = blocked;
+                out = blocked;
             }
         }
         // ----- Model 9: Wavefolder (1st-order ADAA + cascade) -----

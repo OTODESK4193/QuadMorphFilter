@@ -51,9 +51,9 @@ namespace
         /*  3 */ "Oberheim SEM  -  2-pole multimode with soft band-pass saturation. Smooth and vocal.",
         /*  4 */ "Bitcrush  -  SVF followed by bit and sample-rate reduction.  Res = crush amount.",
         /*  5 */ "Vowel Filter  -  Four Klatt formant bands with VTL scaling.  Cutoff sweeps A-I-U-E-O.",
-        /*  6 */ "Comb Filter  -  Tuned delay line with feedback.  Cutoff = pitch, Res = feedback depth.",
-        /*  7 */ "MS-20  -  Sallen-Key with asymmetric drive and a DC blocker. Screams when pushed.",
-        /*  8 */ "Phaser  -  Cascaded all-pass stages producing moving notches.  Res = feedback.",
+        /*  6 */ "Comb Filter  -  Cubic-Lagrange tuned delay with per-type damping.  Cutoff = pitch, Res = FB.",
+        /*  7 */ "MS-20  -  ZDF Korg35 Sallen-Key with diode saturation & DC blocker. Screams when pushed.",
+        /*  8 */ "Phaser  -  Closed-form ZDF all-pass chain (+FB/-FB/Warm/Wide).  Res = feedback.",
         /*  9 */ "Wavefolder  -  Pre-filter then antialiased sine folding.  Res = fold gain.",
         /* 10 */ "FDN Reverb  -  4-line feedback delay network with damping.  Res = decay time.",
         /* 11 */ "Phase Shift  -  Broadband all-pass. Alters phase while leaving the magnitude flat.",
@@ -458,7 +458,7 @@ void FilterPanel::refreshGroupControls(Group& g, const juce::String& suffix, int
     {
         case 23: setTypeTexts("Wet", "Mix", "HP", "Notch");            break; // Waveguide
         case 10: setTypeTexts("Dark", "Mid", "Air", "Open");           break; // FDN Reverb
-        case 8:  setTypeTexts("+FB", "-FB", "HP", "Notch");            break; // Phaser
+        case 8:  setTypeTexts("+FB", "-FB", "Warm", "Wide");          break; // Phaser
         case 11: setTypeTexts("Lin", "Log", "Mirror", "Rand");         break; // Phase Shift
         case 24: setTypeTexts("Up", "Down", "HP", "Notch");            break; // Bode Shifter
         case 26: setTypeTexts("Blend", "BP", "Wet", "Notch");          break; // Phased Array

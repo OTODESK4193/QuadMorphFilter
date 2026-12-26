@@ -4,6 +4,31 @@ MITOSIS の開発・検証方式に準拠し、実測ログ（`verification/`）
 
 ---
 
+## V1.5.4（2026-12-26、Windows x64 / MSVC 19.51 / Ninja / JUCE 9.0.4）
+
+### 変更対象
+- **Model 6（Comb Filter・案 6-B）**: ステートレス 3 次 Lagrange (cubic) FIR 補間へ刷新（LFO / Cutoff 掃引時の IIR 再帰クリックを解消＋群遅延誤差ゼロ）、`dInt ∈ [2, kCombBufMask-3]` 下限保護、SR 非依存 `4 ms` サンプル単位遅延スムージング、`Type` 別キャラクター明確化（`Warm`: 4.5 kHz 1 極 LP ダンピング + `tanh`、`Metal`: 浅い 14 kHz ダンピング + 非対称 `tanh`、`Comb`: クリーン FF `+fb`、`Phase`: クリーン FF `-fb`）。
+- **Model 7（MS-20 Korg35 Sallen-Key・案 7-B）**: 旧 1 サンプル遅延 2 段 LP 構造を廃止し、Zavalishin / Pirkle AN-5 準拠の真の ZDF-TPT Korg35 Sallen-Key（2 極 LP / BP / 2 極 HP / Notch）へ刷新。正帰還 BP 経路にゼロ中心非対称シリコンダイオード飽和＋1 次元 NR（最大 6 回、`kMax = 2.85` [単段] / `2.40` [多段]、最悪 `F' >= 0.2875`）、決定論的熱雑音シード、出力 3.5 Hz DC ブロッカーを統合。
+- **Model 8（All-Pass Phaser・案 8-B）**: 1 サンプル遅延 `ap_out_prev` を廃止し、`N` 段 1 次 TPT APF チェーンの閉形式 ZDF（`y_N = α*u + β`、`|\alpha| < 1`）＋ フィードバック飽和 1 次元瞬時 NR（大域収束 `F' > 0.05`）へ刷新。`Type 2 (Warm)`（段分散 + 非対称 OTA 飽和）と `Type 3 (Wide)`（`-FB` + 段分散 + L/R `±0.14 oct` ステレオオフセット）を解放し、`Auto OS` を `2×`（factor 1）へ引き上げ。
+- **UI / Visualizer 同期**: `ModelCapabilities.h`（Model 8 全 4 Type 有効）、`FilterPanel.cpp`（Model 8 `+FB / -FB / Warm / Wide` + 説明更新）、`FilterVisualizer.cpp`（Model 6 `Warm/Metal` ダンピング LP 複素応答、Model 7 真の Sallen-Key 伝達関数、Model 8 `Warm/Wide` 段分散位相和）。
+
+### 静的スキャン（`Tools/static_scan.py`）
+- `String::formatted.*%s` : **0**
+- `UI non-ASCII literals` : **0**
+
+### ビルド・スモーク検証・デプロイ結果
+- `build.ps1 -SetVersion 1.5.4 -SkipCopy -BuildTests`：**`BUILD_EXIT=0`**（新規 `/W4` 警告 **0**。既存警告のみ）。
+- Standalone 4 秒スモーク起動：**`SMOKE_EXITED_EARLY=False RESPONDING=True`**
+- `dist\latest\Quad-Morph Filter.exe`：`7,875,584 B` / `FileVersion=1.5.4`
+- `dist\latest\Quad-Morph Filter.vst3`：`7,425,536 B` / `FileVersion=1.5.4`
+- `C:\Program Files\Common Files\VST3\Quad-Morph Filter.vst3`：`7,425,536 B` / `FileVersion=1.5.4` / `ProductVersion=1.5.4`（`ROBOCOPY_EXIT=1`）
+
+### 単体テスト（`QuadMorphFilterTests.exe`）— 保留（OS 側ブロック）
+- `M6_COMB_V2`、`M7_MS20_KORG35_V2`、`M8_PHASER_ZDF_V2` を追加しリンク完了（全 23 テスト）。
+- 起動時に V1.5.3 と同様に Windows 側で **`Access is denied`** が返り未実行。ユーザー側での実行確認後に生数値を追記する。
+
+---
+
 ## V1.5.3（2026-12-26、Windows x64 / MSVC 19.51 / Ninja / JUCE 9.0.4）
 
 ### 変更対象

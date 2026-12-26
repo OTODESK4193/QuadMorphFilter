@@ -14,17 +14,36 @@ namespace TptFilter_Spectral
         const float fc = st.smoothedDigitalCutoff;
         const float res = st.currentResVal;
 
+        // ----- Model 8: All-Pass Phaser (V1.5.4: closed-form ZDF + Warm/Wide) -----
+        if (st.filterModel == 8)
+        {
+            const float sr = static_cast<float>(st.sampleRate);
+            const float maxSafeFreq = sr * 0.45f;
+            static constexpr float kStaggerOct[16] = {
+                -0.18f,  0.11f, -0.05f,  0.20f,
+                -0.14f,  0.04f, -0.22f,  0.15f,
+                -0.09f,  0.18f, -0.02f,  0.12f,
+                -0.19f,  0.07f, -0.11f,  0.22f
+            };
+            const bool useStagger = (st.filterType == 2 || st.filterType == 3);
+            const bool useWide    = (st.filterType == 3);
+
+            for (int ch = 0; ch < 2; ++ch)
+            {
+                const float chMult = useWide ? ((ch == 0) ? 0.907519f : 1.101905f) : 1.0f; // +/- 0.14 oct
+                for (int k = 0; k < 16; ++k)
+                {
+                    const float stMult = useStagger ? std::pow(2.0f, kStaggerOct[k]) : 1.0f;
+                    const float sfc = std::clamp(fc * stMult * chMult, 20.0f, maxSafeFreq);
+                    const float wd = juce::MathConstants<float>::pi * sfc / sr;
+                    const float g = std::tan(wd);
+                    st.ap_G[ch][k] = g / (1.0f + g);
+                    st.ap_inv[ch][k] = 1.0f / (1.0f + g);
+                }
+            }
+        }
         // ----- Model 11: Phase Shift (旧 Kilo All-Pass) -----
-        // 2次 ZDF オールパス × N 段カスケード。段間周波数を Type で選択したパターンで分散。
-        //
-        // Type 0: 線形分散 (Lin)  — fc ± spread×0.5×fc の等 Hz 間隔
-        // Type 1: 対数分散 (Log)  — fc × 2^(±spread) のオクターブ単位（旧実装を維持）
-        // Type 2: 鏡像分散 (Mirror)— 偶数段=+方向、奇数段=-方向に交互に展開
-        // Type 3: 固定疑似乱数 (Rand) — 黄金比シーケンスで各段を決定論的に分散
-        //
-        // Q は Spread と連動: q = 0.5 + spread×2.0
-        //   広いスプレッド → 高 Q → 鋭い位相ノッチ（パターンが際立つ）
-        if (st.filterModel == 11)
+        else if (st.filterModel == 11)
         {
             const float maxSafeFreq = (float)st.sampleRate * 0.45f;
             const float spread      = juce::jmap(res, 0.1f, 10.0f, 0.0f, 2.5f);
@@ -132,21 +151,66 @@ namespace TptFilter_Spectral
         const int m = st.filterModel;
         const int ch = channel;
 
-        // ----- Model 8: All-Pass Phaser -----
+        // ----- Model 8: All-Pass Phaser (V1.5.4: closed-form ZDF + NR feedback sat) -----
+        // N-stage 1st-order TPT APF chain: y_N = alpha*u + beta (|alpha| < 1).
+        // Solving y_N - alpha*fb*sat(y_N) = alpha*x + beta guarantees global convergence
+        // because |alpha*fb| < 0.95 -> F'(y_N) > 0.05 always.
+        //   Type 0 (+FB):  classic ZDF phaser
+        //   Type 1 (-FB):  hollow ZDF phaser
+        //   Type 2 (Warm): +FB + stage stagger + subtle asymmetric OTA saturation
+        //   Type 3 (Wide): -FB + stage stagger + stereo L/R offset (+/-0.14 oct)
         if (m == 8)
         {
-            float fb = juce::jmap(st.currentResVal, 0.1f, 10.0f, 0.0f, 0.95f);
+            const int stages = juce::jlimit(1, 16, st.currentStages);
+            float fb = juce::jmap(juce::jlimit(0.1f, 10.0f, st.currentResVal), 0.1f, 10.0f, 0.0f, 0.95f);
             if (st.filterType == 1 || st.filterType == 3) fb = -fb;
-            float in_ap = std::tanh(out + fb * st.ap_out_prev[ch]);
-            for (int stage = 0; stage < st.currentStages; ++stage)
+
+            const bool isWarm = (st.filterType == 2);
+            constexpr float kWarmBias = 0.05f;
+            constexpr float kWarmTanhBias = 0.04995837f; // std::tanh(0.05f)
+
+            float alpha = 1.0f;
+            float beta = 0.0f;
+            for (int stage = 0; stage < stages; ++stage)
             {
-                float v = (in_ap - st.ap_s[stage][ch]) * st.ladderG;
-                float lp = v + st.ap_s[stage][ch];
-                st.ap_s[stage][ch] = lp + v;
-                in_ap = 2.0f * lp - in_ap;
+                const float G = st.ap_G[ch][stage];
+                const float c = 2.0f * G - 1.0f;
+                const float S = st.ap_s[stage][ch] * st.ap_inv[ch][stage];
+                alpha = c * alpha;
+                beta  = c * beta + 2.0f * S;
             }
-            st.ap_out_prev[ch] = in_ap;
-            out = (out + in_ap) * 0.5f;
+
+            const float rhs = alpha * out + beta;
+            const float kfb = alpha * fb;
+            float y = rhs / std::max(0.05f, 1.0f - kfb);
+            float satY = 0.0f;
+            for (int nr = 0; nr < 6; ++nr)
+            {
+                const float t = isWarm ? std::tanh(y + kWarmBias) : std::tanh(y);
+                satY = isWarm ? (t - kWarmTanhBias) : t;
+                const float sech2 = 1.0f - t * t;
+                const float fVal = y - kfb * satY - rhs;
+                const float fPrime = 1.0f - kfb * sech2;
+                const float dy = fVal / std::max(0.05f, fPrime);
+                y -= dy;
+                if (std::abs(dy) < 1.0e-6f)
+                {
+                    satY = isWarm ? (std::tanh(y + kWarmBias) - kWarmTanhBias) : std::tanh(y);
+                    break;
+                }
+            }
+
+            float sig = out + fb * satY;
+            for (int stage = 0; stage < stages; ++stage)
+            {
+                const float G = st.ap_G[ch][stage];
+                const float v = (sig - st.ap_s[stage][ch]) * G;
+                const float lp = v + st.ap_s[stage][ch];
+                st.ap_s[stage][ch] = lp + v;
+                sig = 2.0f * lp - sig;
+            }
+            st.ap_out_prev[ch] = sig;
+            out = (out + sig) * 0.5f;
         }
         // ----- Model 11: Kilo All-Pass -----
         else if (m == 11)

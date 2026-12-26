@@ -42,7 +42,7 @@ static inline std::tuple<int, bool, bool, bool, bool> getModelCaps(int m)
     case 26: return { 3, true,  false, true,  false }; // Phased Array: LP/HP
 
            // ===== Phaser =====
-    case 8:  return { 3, true,  true,  false, false }; // Phaser: +FB(LP) / -FB(BP) の2択のみ
+    case 8:  return { 3, true,  true,  true,  true };  // Phaser: +FB / -FB / Warm (OTA+stagger) / Wide (stereo)
 
            // ===== デフォルト: 全オプション有効 =====
     default: return { 3, true,  true,  true,  true };

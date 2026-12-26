@@ -392,35 +392,69 @@ float FilterVisualizer::magnitudeFor(float freq, const Snapshot& sn)
     }
     else if (modelIdx == 6)
     {
+        // Comb Filter V1.5.4: per-type LP damping reflected for Warm/Metal
         const int stages = (slopeIdx == 0) ? 1 : (slopeIdx == 1) ? 2 : (slopeIdx == 2) ? 4 : 8;
         const float sr = (sn.sampleRate > 1000.0f) ? sn.sampleRate : 48000.0f;
         const float delaySamples = sr / freqLimit;
-        float fb = juce::jmap(res, 0.1f, 10.0f, 0.0f, 0.95f);
+        float fb = juce::jmap(juce::jlimit(0.1f, 10.0f, res), 0.1f, 10.0f, 0.0f, 0.95f);
         if (t == 1 || t == 3) fb = -fb;
         const float wD = 2.0f * juce::MathConstants<float>::pi * freq * (delaySamples / sr);
-        const float m = (t == 0 || t == 1)
-            ? (1.0f / std::sqrt(1.0f + fb * fb - 2.0f * fb * std::cos(wD)))
-            : std::sqrt(1.0f + fb * fb + 2.0f * fb * std::cos(wD));
+        const std::complex<float> zD(std::cos(wD), -std::sin(wD));
+        float m = 1.0f;
+        if (t == 0)
+        {
+            const std::complex<float> hLp = 1.0f / std::complex<float>(1.0f, freq / 4500.0f);
+            m = 1.0f / std::max(0.02f, std::abs(std::complex<float>(1.0f, 0.0f) - fb * hLp * zD));
+        }
+        else if (t == 1)
+        {
+            const std::complex<float> hLp = 0.75f + 0.25f / std::complex<float>(1.0f, freq / 14000.0f);
+            m = 1.0f / std::max(0.02f, std::abs(std::complex<float>(1.0f, 0.0f) - fb * hLp * zD));
+        }
+        else
+        {
+            m = std::abs(std::complex<float>(1.0f, 0.0f) + fb * zD);
+        }
         mag = std::pow(m, (float)stages);
     }
     else if (modelIdx == 7)
     {
+        // MS-20 Korg35 Sallen-Key V1.5.4: H(s) = {1, s, s^2, 1+s^2} / (s^2 + (2-k)s + 1)
         const int stages = (slopeIdx == 0) ? 1 : (slopeIdx == 1) ? 2 : (slopeIdx == 2) ? 4 : 8;
-        const float ms_res = juce::jmap(juce::jlimit(0.1f, 10.0f, res), 0.1f, 10.0f, 0.0f, 2.5f);
-        const float d = 1.0f / (ms_res + 0.1f);
-        const float den = std::sqrt(std::pow(1.0f - w2, 2.0f) + std::pow(w_norm * d, 2.0f));
-        float m = 1.0f / den;
-        if (t == 1) m *= w_norm; else if (t == 2) m *= w2; else if (t == 3) m *= std::abs(1.0f - w2);
-        mag = std::pow(m, (float)stages) * (1.0f + ms_res * 0.2f);
+        const float kMax = (stages > 1) ? 2.40f : 2.85f;
+        const float ms_k = juce::jmap(juce::jlimit(0.1f, 10.0f, res), 0.1f, 10.0f, 0.0f, kMax);
+        // Diode clipping saturates self-oscillation beyond k=2.0 instead of dropping Q.
+        const float damp = (ms_k >= 1.95f) ? 0.05f : (2.0f - ms_k);
+        const float den = std::sqrt(std::pow(1.0f - w2, 2.0f) + std::pow(w_norm * damp, 2.0f));
+        float m = 1.0f / std::max(0.005f, den);
+        if (t == 1) m *= w_norm;
+        else if (t == 2) m *= w2;
+        else if (t == 3) m *= std::abs(1.0f - w2);
+        mag = std::pow(m, (float)stages) * (1.0f + res * 0.15f);
     }
     else if (modelIdx == 8)
     {
+        // All-Pass Phaser V1.5.4: exact closed-form ZDF + stagger for Warm/Wide
+        static constexpr float kStaggerOct[16] = {
+            -0.18f,  0.11f, -0.05f,  0.20f,
+            -0.14f,  0.04f, -0.22f,  0.15f,
+            -0.09f,  0.18f, -0.02f,  0.12f,
+            -0.19f,  0.07f, -0.11f,  0.22f
+        };
         const int stages = (slopeIdx == 0) ? 2 : (slopeIdx == 1) ? 4 : (slopeIdx == 2) ? 8 : 16;
-        const float phi = -2.0f * std::atan(freq / freqLimit);
+        const bool useStagger = (t == 2 || t == 3);
+        float totalPhi = 0.0f;
+        for (int k = 0; k < stages; ++k)
+        {
+            const float sfc = useStagger
+                ? juce::jlimit(20.0f, 20000.0f, freqLimit * std::pow(2.0f, kStaggerOct[k]))
+                : freqLimit;
+            totalPhi += -2.0f * std::atan(freq / sfc);
+        }
         float fb = juce::jmap(juce::jlimit(0.1f, 10.0f, res), 0.1f, 10.0f, 0.0f, 0.95f);
         if (t == 1 || t == 3) fb = -fb;
-        const float c_ap = std::cos((float)stages * phi);
-        const float s_ap = std::sin((float)stages * phi);
+        const float c_ap = std::cos(totalPhi);
+        const float s_ap = std::sin(totalPhi);
         const float den2 = (1.0f - fb * c_ap) * (1.0f - fb * c_ap) + (fb * s_ap) * (fb * s_ap);
         const float rya = (c_ap - fb) / den2;
         const float iya = s_ap / den2;

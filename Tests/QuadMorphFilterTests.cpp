@@ -1352,6 +1352,219 @@ int main(int argc, char* argv[])
     }
 
     // ------------------------------------------------------------------------
+    // M6: Model 6 Comb Filter V2 (cubic Lagrange FIR + per-type damping)
+    // ------------------------------------------------------------------------
+    {
+        auto runM6 = [](int type, float fc, float res, double freq, double sr = 48000.0)
+        {
+            auto fp = std::make_unique<TptFilter>();
+            TptFilter& f = *fp;
+            f.prepare(sr, 128, 2);
+            f.setOsMode(1); // Auto 2x OS
+            f.setModel(6);
+            f.setType(type);
+            f.setSlope(0);
+            f.setCutoff(fc);
+            f.setResonance(res);
+            juce::AudioBuffer<float> warm(2, 128 * 40);
+            warm.clear();
+            processInBlocks(f, warm, 128);
+            juce::AudioBuffer<float> buf(2, 4096);
+            for (int i = 0; i < 4096; ++i)
+            {
+                const float s = static_cast<float>(0.25 * std::sin(2.0 * kPi * freq * i / sr));
+                buf.setSample(0, i, s);
+                buf.setSample(1, i, s);
+            }
+            processInBlocks(f, buf, 128);
+            return buf;
+        };
+
+        std::array<juce::AudioBuffer<float>, 4> modes;
+        bool allFin = true;
+        for (int t = 0; t < 4; ++t)
+        {
+            modes[(size_t)t] = runM6(t, 1000.0f, 6.0f, 8000.0);
+            if (!bufferAllFinite(modes[(size_t)t])) allFin = false;
+        }
+        const double warmHiRms  = calcRms(modes[0], 1024, 2048);
+        const double metalHiRms = calcRms(modes[1], 1024, 2048);
+
+        // Fast cutoff sweep click check
+        double maxJump = 0.0;
+        {
+            auto fp = std::make_unique<TptFilter>();
+            TptFilter& f = *fp;
+            f.prepare(48000.0, 128, 2);
+            f.setOsMode(1);
+            f.setModel(6);
+            f.setType(0);
+            f.setSlope(0);
+            f.setResonance(7.0f);
+            juce::AudioBuffer<float> blk(2, 128);
+            float prev = 0.0f;
+            for (int b = 0; b < 64; ++b)
+            {
+                const float fc = 400.0f + 1200.0f * (static_cast<float>(b) / 63.0f);
+                f.setCutoff(fc);
+                for (int i = 0; i < 128; ++i)
+                {
+                    const int idx = b * 128 + i;
+                    const float s = static_cast<float>(0.25 * std::sin(2.0 * kPi * 220.0 * idx / 48000.0));
+                    blk.setSample(0, i, s);
+                    blk.setSample(1, i, s);
+                }
+                f.process(blk);
+                if (!bufferAllFinite(blk)) allFin = false;
+                for (int i = 0; i < 128; ++i)
+                {
+                    const float cur = blk.getSample(0, i);
+                    maxJump = std::max(maxJump, static_cast<double>(std::abs(cur - prev)));
+                    prev = cur;
+                }
+            }
+        }
+
+        double minTypeDiff = 1e9;
+        for (int a = 0; a < 4; ++a)
+            for (int b = a + 1; b < 4; ++b)
+            {
+                double mx = 0.0;
+                for (int i = 1024; i < 3072; ++i)
+                    mx = std::max(mx, static_cast<double>(std::abs(modes[(size_t)a].getSample(0, i) - modes[(size_t)b].getSample(0, i))));
+                minTypeDiff = std::min(minTypeDiff, mx);
+            }
+
+        const bool pass = allFin && warmHiRms < metalHiRms && minTypeDiff > 0.01 && maxJump < 1.0;
+        std::ostringstream oss;
+        oss << std::fixed << std::setprecision(4)
+            << "warm8k=" << warmHiRms << " metal8k=" << metalHiRms
+            << " sweepMaxJump=" << maxJump << " minTypeDiff=" << minTypeDiff
+            << " finite=" << (allFin ? 1 : 0);
+        failures += reportResult("M6_COMB_V2", pass, oss.str());
+    }
+
+    // ------------------------------------------------------------------------
+    // M7: Model 7 MS-20 Korg35 Sallen-Key V2 (ZDF-TPT + 2-pole HP + self-osc)
+    // ------------------------------------------------------------------------
+    {
+        auto runM7 = [](int type, int slope, float fc, float res, double sr, double freq, bool silence)
+        {
+            auto fp = std::make_unique<TptFilter>();
+            TptFilter& f = *fp;
+            f.prepare(sr, 128, 2);
+            f.setOsMode(1); // Auto 2x OS
+            f.setModel(7);
+            f.setType(type);
+            f.setSlope(slope);
+            f.setCutoff(fc);
+            f.setResonance(res);
+            juce::AudioBuffer<float> warm(2, 128 * 40);
+            warm.clear();
+            processInBlocks(f, warm, 128);
+            f.reset();
+            juce::AudioBuffer<float> buf(2, 4096);
+            for (int i = 0; i < 4096; ++i)
+            {
+                const float s = silence ? 0.0f : static_cast<float>(0.25 * std::sin(2.0 * kPi * freq * i / sr));
+                buf.setSample(0, i, s);
+                buf.setSample(1, i, s);
+            }
+            processInBlocks(f, buf, 128);
+            return buf;
+        };
+
+        bool allFin = true;
+        for (double sr : { 44100.0, 48000.0, 96000.0, 192000.0 })
+            for (int t = 0; t < 4; ++t)
+                for (int sl = 0; sl < 4; ++sl)
+                {
+                    auto b = runM7(t, sl, 1200.0f, 9.5f, sr, 440.0, false);
+                    if (!bufferAllFinite(b) || calcPeak(b) > 25.0) allFin = false;
+                }
+
+        // True 2-pole HP attenuation check (500 Hz vs 4000 Hz at fc=2000 Hz)
+        auto hpLo = runM7(2, 0, 2000.0f, 0.1f, 48000.0, 500.0, false);
+        auto hpHi = runM7(2, 0, 2000.0f, 0.1f, 48000.0, 4000.0, false);
+        const double hpAttenDb = 20.0 * std::log10(
+            std::max(1e-9, dftAmp(hpLo.getReadPointer(0), 1024, 2560, 500.0, 48000.0))
+          / std::max(1e-9, dftAmp(hpHi.getReadPointer(0), 1024, 2560, 4000.0, 48000.0)));
+
+        // Deterministic self-oscillation check
+        auto oscA = runM7(0, 0, 1000.0f, 10.0f, 48000.0, 0.0, true);
+        auto oscB = runM7(0, 0, 1000.0f, 10.0f, 48000.0, 0.0, true);
+        double detDiff = 0.0;
+        for (int i = 0; i < 4096; ++i)
+            detDiff = std::max(detDiff, static_cast<double>(std::abs(oscA.getSample(0, i) - oscB.getSample(0, i))));
+
+        const bool pass = allFin && hpAttenDb < -18.0 && detDiff == 0.0;
+        std::ostringstream oss;
+        oss << std::fixed << std::setprecision(2)
+            << "hp(500/4k)=" << hpAttenDb << "dB detDiff=" << detDiff
+            << " oscPk=" << calcPeak(oscA) << " finite=" << (allFin ? 1 : 0);
+        failures += reportResult("M7_MS20_KORG35_V2", pass, oss.str());
+    }
+
+    // ------------------------------------------------------------------------
+    // M8: Model 8 All-Pass Phaser V2 (closed-form ZDF + Warm/Wide stereo)
+    // ------------------------------------------------------------------------
+    {
+        auto runM8 = [](int type, int slope, float fc, float res)
+        {
+            auto fp = std::make_unique<TptFilter>();
+            TptFilter& f = *fp;
+            f.prepare(48000.0, 128, 2);
+            f.setOsMode(1); // Auto 2x OS
+            f.setModel(8);
+            f.setType(type);
+            f.setSlope(slope);
+            f.setCutoff(fc);
+            f.setResonance(res);
+            juce::AudioBuffer<float> warm(2, 128 * 40);
+            warm.clear();
+            processInBlocks(f, warm, 128);
+            juce::AudioBuffer<float> buf(2, 4096);
+            for (int i = 0; i < 4096; ++i)
+            {
+                const float s = static_cast<float>(0.25 * std::sin(2.0 * kPi * 1000.0 * i / 48000.0));
+                buf.setSample(0, i, s);
+                buf.setSample(1, i, s);
+            }
+            processInBlocks(f, buf, 128);
+            return buf;
+        };
+
+        auto extreme = runM8(0, 3, 10000.0f, 10.0f);
+        bool allFin = bufferAllFinite(extreme) && calcPeak(extreme) < 10.0;
+
+        std::array<juce::AudioBuffer<float>, 4> modes;
+        for (int t = 0; t < 4; ++t)
+        {
+            modes[(size_t)t] = runM8(t, 2, 1000.0f, 7.0f);
+            if (!bufferAllFinite(modes[(size_t)t])) allFin = false;
+        }
+        double minTypeDiff = 1e9;
+        for (int a = 0; a < 4; ++a)
+            for (int b = a + 1; b < 4; ++b)
+            {
+                double mx = 0.0;
+                for (int i = 1024; i < 3072; ++i)
+                    mx = std::max(mx, static_cast<double>(std::abs(modes[(size_t)a].getSample(0, i) - modes[(size_t)b].getSample(0, i))));
+                minTypeDiff = std::min(minTypeDiff, mx);
+            }
+        double wideLrDiff = 0.0;
+        for (int i = 1024; i < 3072; ++i)
+            wideLrDiff = std::max(wideLrDiff, static_cast<double>(std::abs(modes[3].getSample(0, i) - modes[3].getSample(1, i))));
+
+        const bool pass = allFin && minTypeDiff > 0.01 && wideLrDiff > 0.01;
+        std::ostringstream oss;
+        oss << std::fixed << std::setprecision(4)
+            << "minTypeDiff=" << minTypeDiff << " wideLrDiff=" << wideLrDiff
+            << " extPk=" << calcPeak(extreme) << " finite=" << (allFin ? 1 : 0);
+        failures += reportResult("M8_PHASER_ZDF_V2", pass, oss.str());
+    }
+
+    // ------------------------------------------------------------------------
     // V1: Full 28-model Visualizer audit + 0 dB C1 continuity
     // ------------------------------------------------------------------------
     {

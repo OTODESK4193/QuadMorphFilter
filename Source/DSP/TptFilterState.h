@@ -114,6 +114,12 @@ struct TptFilterState
     float combBuffer[8][2][kCombBufSize] = {};
     int   combWriteIdx[8][2] = {};
     float comb_ap_state[8][2] = {};
+    // Model 6 (Comb V1.5.4): per-sample delay smoothing + per-stage damping LP
+    float combDelaySmoothed[2] = {};
+    float combDampState[8][2] = {};
+    float combDelayCoef = 0.005f;
+    float combDampWarmAlpha = 0.5f;
+    float combDampMetalAlpha = 0.2f;
 
     // ===== MS-20 SK Filter =====
     float sk_s1[8][2] = {};
@@ -129,8 +135,10 @@ struct TptFilterState
     // alpha = exp(-2π·fc/SR) で fc = 3.5Hz を SR によらず一定に保つ。
     float ms20DcAlpha = 0.9995f;  // デフォルト = 44.1kHz 相当
 
-    // ===== All-Pass Phaser =====
+    // ===== All-Pass Phaser (Model 8 V1.5.4: closed-form ZDF + precomputed coeffs) =====
     float ap_s[16][2] = {};
+    float ap_G[2][16] = {};
+    float ap_inv[2][16] = {};
     float ap_out_prev[2] = {};
 
     // ===== Kilo All-Pass =====

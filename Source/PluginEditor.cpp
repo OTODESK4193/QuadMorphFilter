@@ -8,7 +8,7 @@
 #include "PresetRandomiser.h"
 
 #ifndef QUADMORPH_VERSION
- #define QUADMORPH_VERSION "1.5.3"
+ #define QUADMORPH_VERSION "1.5.4"
 #endif
 
 namespace

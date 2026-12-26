@@ -89,6 +89,12 @@ void TptFilter::updateRateDependentCoeffs(double effectiveRate)
     constexpr float kMs20DcCutoffHz = 3.5f;
     state.ms20DcAlpha = std::exp(-juce::MathConstants<float>::twoPi
                                  * kMs20DcCutoffHz / sr);
+
+    // ----- Comb Filter (Model 6 V1.5.4) -----
+    // Smooth delay time changes (tau = 4 ms) and keep damping cutoffs SR-invariant.
+    state.combDelayCoef = 1.0f - std::exp(-1.0f / (0.004f * sr));
+    state.combDampWarmAlpha = std::exp(-juce::MathConstants<float>::twoPi * 4500.0f / sr);
+    state.combDampMetalAlpha = std::exp(-juce::MathConstants<float>::twoPi * 14000.0f / sr);
 }
 
 // ==========================================
@@ -105,6 +111,7 @@ void TptFilter::reset()
             state.dp_s1[stage][ch] = 0.0f; state.dp_s2[stage][ch] = 0.0f;
             for (int pole = 0; pole < 4; ++pole) state.zdfState[stage][ch][pole] = 0.0f;
             state.combWriteIdx[stage][ch] = 0; state.comb_ap_state[stage][ch] = 0.0f;
+            state.combDampState[stage][ch] = 0.0f;
             std::fill(std::begin(state.combBuffer[stage][ch]),
                       std::end  (state.combBuffer[stage][ch]), 0.0f);
             state.pa_s[stage][ch] = 0.0f;
@@ -152,6 +159,7 @@ void TptFilter::reset()
     for (int ch = 0; ch < 2; ++ch) {
         state.rmsIn[ch] = 0.0f; state.rmsOut[ch] = 0.0f; state.agcGain[ch] = 1.0f;
         state.srrPhase[ch] = 0.0f; state.srrHeld[ch] = 0.0f; state.srrPrevHeld[ch] = 0.0f;
+        state.combDelaySmoothed[ch] = 0.0f;
         state.ap_out_prev[ch] = 0.0f;
         state.lpgEnv[ch] = 0.0f; state.bodePhase[ch] = 0.0f;
         state.bodeOutPrev[ch] = 0.0f;
@@ -202,6 +210,11 @@ void TptFilter::setModel(int newModel)
 {
     if (state.filterModel == newModel) return;
     state.filterModel = newModel;
+    if (newModel == 6)
+    {
+        state.combDelaySmoothed[0] = 0.0f;
+        state.combDelaySmoothed[1] = 0.0f;
+    }
     lastCutoff = -1.0f;
     // Auto モードではモデルごとに最適な OS ファクターへ切り替える。
     // 【V1.1.0】以前はここで rebuildOversampler() が走り、Model を回すたびに
@@ -222,7 +235,7 @@ void TptFilter::setResonance(float newResonance)
 
 void TptFilter::setType(int newType)
 {
-    if (state.filterType != newType && (state.filterModel == 5 || state.filterModel == 11))
+    if (state.filterType != newType && (state.filterModel == 5 || state.filterModel == 8 || state.filterModel == 11))
         lastCutoff = -1.0f;
     state.filterType = newType;
 }
@@ -392,7 +405,7 @@ int TptFilter::getAutoOsFactor(int m) noexcept
 {
     if (m == 9) return 2;
     if (m == 1 || m == 2 || m == 3 || m == 4 || m == 6 || m == 7 ||
-        m == 10 || m == 12 || m == 13 || m == 14 || m == 15 || m == 16) return 1;
+        m == 8 || m == 10 || m == 12 || m == 13 || m == 14 || m == 15 || m == 16) return 1;
     // Model 10 (FDN Reverb): SVF プリフィルターの共鳴エイリアシング低減のため 2× OS
     return 0;
 }
@@ -416,7 +429,7 @@ void TptFilter::updateCoefficients()
         TptFilter_AnalogEmulation::updateCoeffs(state);
     else if (m >= 17 && m <= 20)
         TptFilter_DigitalPrecision::updateCoeffs(state);
-    else if (m == 11 || m == 25)
+    else if (m == 8 || m == 11 || m == 25)
         TptFilter_Spectral::updateCoeffs(state);
     else if (m == 2)
         TptFilter_Ladder::updateCoeffs(state);
