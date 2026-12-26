@@ -4,6 +4,31 @@ MITOSIS の開発・検証方式に準拠し、実測ログ（`verification/`）
 
 ---
 
+## V1.5.7（2026-12-26、Windows x64 / MSVC 19.51 / Ninja / JUCE 9.0.4）
+
+### 変更対象
+- **Model 15（Roland Jupiter IR3109・案 15-B）**: 既存の `processOtaLadderStage` を `driveScale` 対応へ拡張し、広いヘッドルーム（`driveScale = 0.80`）＋極微量の偶数次バイアス `{+0.008, -0.006, +0.007, -0.005}`＋厚めの `bassComp = 0.55` の 4 段 ZDF-NR へ刷新。DC オフセット `1e-6` と `comp` ブーストを撤廃。
+- **Model 16（EDP Wasp CMOS・案 16-B）**: 旧状態更新外側クリップを撤廃し、C¹ 連続単調増加な非対称 CMOS 飽和（正側 `v/(1+2.2v)` / 負側 `v/(1-1.1v)`）を BP 帰還の瞬時 ZDF-NR（`f' >= 1.0`）へ統合。各段出力に 3.5 Hz DC ブロッカー（`ms20DcAlpha` 排他共用）を追加して直流オフセットを除去。
+- **Model 17（Butterworth・案 17-B）**: `BiquadCoeffs::nyqMatch` を追加し、`Type 0 (LP)` への Vicanek-TPT マッチド LP 補正（`setType()` での係数再計算トリガ追加）、`Type 1 (BP)` の各段 unity-peak 正規化（`2R*bp`）、高次でも暴れない穏やかな `qBoost`（`1.0..2.2`, `Q <= 12`）を適用。
+- **UI / Visualizer 同期**: `FilterPanel.cpp`（Model 15/16/17 説明更新）、`FilterVisualizer.cpp`（Model 15 `bassComp=0.55` 合流、Model 17 `qBoost=1.0..2.2` / `Q <= 12` / unity BP 同期）。
+
+### 静的スキャン（`Tools/static_scan.py`）
+- `String::formatted.*%s` : **0**
+- `UI non-ASCII literals` : **0**
+
+### ビルド・スモーク検証・デプロイ結果
+- `build.ps1 -SetVersion 1.5.7 -SkipCopy -BuildTests`：初回のみ `processMoogStage` 側へ誤混入した `invDrive` 1 箇所で自動ロールバック → 修正後 **`BUILD_EXIT=0`**（新規 `/W4` 警告 **0**。既存警告のみ）。
+- Standalone 4 秒スモーク起動：**`SMOKE_EXITED_EARLY=False RESPONDING=True`**
+- `dist\latest\Quad-Morph Filter.exe`：`7,885,312 B` / `FileVersion=1.5.7`
+- `dist\latest\Quad-Morph Filter.vst3`：`7,435,264 B` / `FileVersion=1.5.7`
+- `C:\Program Files\Common Files\VST3\Quad-Morph Filter.vst3`：`7,435,264 B` / `FileVersion=1.5.7`（`ROBOCOPY_EXIT=1`）
+
+### 単体テスト（`QuadMorphFilterTests.exe`）— 保留（OS 側ブロック）
+- `M15_JUPITER_IR3109_V2`、`M16_WASP_CMOS_V2`、`M17_BUTTERWORTH_V2` を追加しリンク完了（`7,399,424 B`、全 32 テスト）。
+- V1.5.3〜V1.5.6 と同様に Windows 側で `Access is denied` となるため自動実行はスキップ。
+
+---
+
 ## V1.5.6（2026-12-26、Windows x64 / MSVC 19.51 / Ninja / JUCE 9.0.4）
 
 ### 変更対象

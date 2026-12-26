@@ -362,43 +362,68 @@ namespace TptFilter_SVF
                 out = static_cast<float>(folded);
             }
         }
-        // ----- Model 16: EDP Wasp CMOS -----
-        // 実機解析:
-        //   EDP Wasp は CD4007 CMOS ロジックを VCF に使用（非常に異例）。
-        //   CMOS の pull-up（PMOS）は pull-down（NMOS）より駆動力が弱いため
-        //   正側が早くクリップし、負側はやや余裕がある → 非対称クリッピング。
-        //   この非対称性が偶数次高調波（2次歪み）を生み、Wasp 固有の "ギザギザ" 感を作る。
-        //
-        // 非対称 waspClip:
-        //   正側: v / (1 + v * 3.0)   → 飽和限界 ≈ +0.33  (強くクリップ)
-        //   負側: v / (1 - v * 1.5)   → 飽和限界 ≈ -0.67  (弱めにクリップ)
-        //   小信号ゲイン (v→0) は両側とも 1.0 で連続
-        //
-        // ゲイン正規化:
-        //   旧実装の `out * 1.5f + clamp` は常時 +3.5dB のゲインオフセットをもたらし
-        //   モーフィング時に音量が突然変化する原因となっていた。
-        //   削除して AGC（processSample 末尾）に委ねる。
+        // ----- Model 16: EDP Wasp CMOS (V1.5.7: ZDF-NR asymmetric CMOS + DC blocker) -----
+        // C1-continuous monotonic asymmetric saturation models CD4007/CD4069 unipolar rails
+        // inside the instantaneous BP feedback loop; 3.5 Hz DC blocker removes offset drift.
         else if (m == 16)
         {
-            auto waspClip = [](float v) -> float {
-                return (v >= 0.0f)
-                    ? v / (1.0f + v * 3.0f)    // PMOS pull-up 制限: 強めクリップ
-                    : v / (1.0f - v * 1.5f);   // NMOS pull-down: 弱めクリップ (v<0 なので分母>1)
+            auto waspSat = [](float v, float& outDeriv) noexcept -> float
+            {
+                if (v >= 0.0f)
+                {
+                    const float d = 1.0f + 2.2f * v;
+                    outDeriv = 1.0f / (d * d);
+                    return v / d;
+                }
+                const float d = 1.0f - 1.1f * v;
+                outDeriv = 1.0f / (d * d);
+                return v / d;
             };
+
+            const float inv1g2 = 1.0f / (1.0f + st.g * st.g);
+            const float A = 2.0f * st.R * st.g * inv1g2;
+            const float dcAlpha = st.ms20DcAlpha;
+
             for (int stage = 0; stage < st.currentStages; ++stage)
             {
-                float hp = (out - (2.0f * st.R + st.g) * st.s1[stage][ch]
-                    - st.s2[stage][ch]) * st.h;
-                float bp = st.g * hp + st.s1[stage][ch];
-                float lp = st.g * bp + st.s2[stage][ch];
-                st.s1[stage][ch] = waspClip(st.g * hp + bp);
-                st.s2[stage][ch] = waspClip(st.g * bp + lp);
-                if (st.filterType == 0)      out = lp;
-                else if (st.filterType == 1) out = bp;
-                else if (st.filterType == 2) out = hp;
-                else                         out = lp + hp;
+                float& s1 = st.s1[stage][ch];
+                float& s2 = st.s2[stage][ch];
+                const float B = (st.g * out + s1 - st.g * s2) * inv1g2;
+
+                float bp = B / (1.0f + A);
+                float bpSat = 0.0f;
+                for (int nr = 0; nr < 6; ++nr)
+                {
+                    float deriv = 1.0f;
+                    bpSat = waspSat(bp, deriv);
+                    const float fVal = bp + A * bpSat - B;
+                    const float fPrime = 1.0f + A * deriv;
+                    const float dbp = fVal / fPrime;
+                    bp -= dbp;
+                    if (std::abs(dbp) < 1.0e-6f)
+                    {
+                        bpSat = waspSat(bp, deriv);
+                        break;
+                    }
+                }
+
+                const float hp = (out - 2.0f * st.R * bpSat - st.g * s1 - s2) * inv1g2;
+                const float lp = st.g * bp + s2;
+                s1 = st.g * hp + bp;
+                s2 = st.g * bp + lp;
+
+                float rawOut;
+                if (st.filterType == 0)      rawOut = lp;
+                else if (st.filterType == 1) rawOut = bp;
+                else if (st.filterType == 2) rawOut = hp;
+                else                         rawOut = lp + hp;
+
+                // 3.5 Hz DC blocker removes asymmetric CMOS DC shift (shared with Model 7 exclusively)
+                const float blocked = rawOut - st.ms20_dc_x1[stage][ch] + dcAlpha * st.ms20_dc_y1[stage][ch];
+                st.ms20_dc_x1[stage][ch] = rawOut;
+                st.ms20_dc_y1[stage][ch] = blocked;
+                out = blocked;
             }
-            // ゲイン補正なし: AGC が RMS ベースで自動補正する
         }
         // ----- Model 23: Waveguide Mesh (多段反射) -----
         // アーキテクチャ: 反射ループ × N 段カスケード (N = currentStages = 1/2/4/8)

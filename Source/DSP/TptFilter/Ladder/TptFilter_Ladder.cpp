@@ -278,7 +278,7 @@ namespace TptFilter_Ladder
     // =========================================================================
     static float processOtaLadderStage(int stage, int ch, float x, TptFilterState& st,
                                        const float (&kBias)[4], const float (&kTanhBias)[4],
-                                       float kBassComp) noexcept
+                                       float kBassComp, float driveScale = 1.0f) noexcept
     {
         float& s1 = st.zdfState[stage][ch][0];
         float& s2 = st.zdfState[stage][ch][1];
@@ -298,7 +298,7 @@ namespace TptFilter_Ladder
         const float k = twoPole ? (st.ladderRes * 0.45f) : st.ladderRes;
 
         const float noise = (k > 3.5f) ? (nextThermalNoise(st.noiseRng[ch]) * 2.0e-6f) : 0.0f;
-        const float xComp = x * (1.0f + k * kBassComp) + noise;
+        const float xComp = (x * driveScale) * (1.0f + k * kBassComp) + noise;
 
         const float sigma = twoPole
             ? (G * S1 + S2)
@@ -352,19 +352,20 @@ namespace TptFilter_Ladder
         const float y4 = std::tanh(v4 + s4);
         s4 += 2.0f * v4;
 
+        const float invDrive = 1.0f / driveScale;
         if (twoPole)
         {
-            if (st.filterType == 0)      return y2;
-            else if (st.filterType == 1) return 2.0f * (y1 - y2);
-            else if (st.filterType == 2) return uSat - 2.0f * y1 + y2;
-            else                         return y2 + (uSat - 2.0f * y1 + y2);
+            if (st.filterType == 0)      return y2 * invDrive;
+            else if (st.filterType == 1) return 2.0f * (y1 - y2) * invDrive;
+            else if (st.filterType == 2) return (uSat - 2.0f * y1 + y2) * invDrive;
+            else                         return (y2 + (uSat - 2.0f * y1 + y2)) * invDrive;
         }
         else
         {
-            if (st.filterType == 0)      return y4;
-            else if (st.filterType == 1) return 4.0f * (y2 - y4);
-            else if (st.filterType == 2) return uSat - 4.0f * y1 + 6.0f * y2 - 4.0f * y3 + y4;
-            else                         return y4 + (uSat - 4.0f * y1 + 6.0f * y2 - 4.0f * y3 + y4);
+            if (st.filterType == 0)      return y4 * invDrive;
+            else if (st.filterType == 1) return 4.0f * (y2 - y4) * invDrive;
+            else if (st.filterType == 2) return (uSat - 4.0f * y1 + 6.0f * y2 - 4.0f * y3 + y4) * invDrive;
+            else                         return (y4 + (uSat - 4.0f * y1 + 6.0f * y2 - 4.0f * y3 + y4)) * invDrive;
         }
     }
 
@@ -409,56 +410,15 @@ namespace TptFilter_Ladder
 
         if (m == 15)
         {
+            // Model 15 (Roland Jupiter IR3109 V1.5.7): silky wide headroom (driveScale=0.80)
+            // + subtle even-order bias + generous bass compensation (0.55)
+            static constexpr float kJupBias[4] = { 0.008f, -0.006f, 0.007f, -0.005f };
+            static const float kJupTanhBias[4] = {
+                std::tanh(0.008f), std::tanh(-0.006f), std::tanh(0.007f), std::tanh(-0.005f)
+            };
             for (int stage = 0; stage < st.currentStages; ++stage)
-            {
-                float s1_ = st.zdfState[stage][ch][0];
-                float s2_ = st.zdfState[stage][ch][1];
-                float s3_ = st.zdfState[stage][ch][2];
-                float s4_ = st.zdfState[stage][ch][3];
-                const float inv1pg = 1.0f / (1.0f + st.g);
-                float S1 = s1_ * inv1pg;
-                float S2 = s2_ * inv1pg;
-                float S3 = s3_ * inv1pg;
-                float S4 = s4_ * inv1pg;
-                const float G  = st.ladderG;
-                const float G2 = G * G;
-                const float G3 = G * G2;
-                float sigma = G3 * S1 + G2 * S2 + G * S3 + S4;
-                float c = out - st.ladderRes * sigma;
-
-                float u_pre = c;
-                if (st.ladderRes > 3.5f) u_pre += 1e-6f;
-                float u = u_pre / (1.0f + std::abs(u_pre * 0.5f));
-
-                float v1 = (u - s1_) * st.ladderG;
-                float y1 = std::tanh(v1 + s1_);
-                st.zdfState[stage][ch][0] = s1_ + 2.0f * v1;
-
-                float v2 = (y1 - s2_) * st.ladderG;
-                float y2 = std::tanh(v2 + s2_);
-                st.zdfState[stage][ch][1] = s2_ + 2.0f * v2;
-
-                float v3 = (y2 - s3_) * st.ladderG;
-                float y3 = std::tanh(v3 + s3_);
-                st.zdfState[stage][ch][2] = s3_ + 2.0f * v3;
-
-                float v4 = (y3 - s4_) * st.ladderG;
-                float y4 = std::tanh(v4 + s4_);
-                st.zdfState[stage][ch][3] = s4_ + 2.0f * v4;
-
-                if (st.slopeIdx == 0) {
-                    if (st.filterType == 0)      out = y2;
-                    else if (st.filterType == 1) out = 2.0f * (y1 - y2);
-                    else if (st.filterType == 2) out = out - 2.0f * y1 + y2;
-                    else                         out = y2 + (out - 2.0f * y1 + y2);
-                }
-                else {
-                    if (st.filterType == 0)      out = y4;
-                    else if (st.filterType == 1) out = 4.0f * (y2 - y4);
-                    else if (st.filterType == 2) out = out - 4.0f * y1 + 6.0f * y2 - 4.0f * y3 + y4;
-                    else                         out = y4 + (out - 4.0f * y1 + 6.0f * y2 - 4.0f * y3 + y4);
-                }
-            }
+                out = processOtaLadderStage(stage, ch, out, st, kJupBias, kJupTanhBias, 0.55f, 0.80f);
+            return out;
         }
         return out;
     }

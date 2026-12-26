@@ -40,13 +40,11 @@ namespace TptFilter_DigitalPrecision
 
             if (m == 17)
             {
-                // ── Butterworth: Reso → Q 倍率（Peak）──
-                // 純粋 Butterworth の Q に Reso で乗数をかける。
-                // Res=min → 1.0倍（フラット）, Res=max → 3.0倍（共振ピーク）
-                float theta    = pi * (2.0f * k + 1.0f) / (2.0f * st.filterOrder);
-                float qButter  = 1.0f / (2.0f * std::sin(theta));
-                float qBoost   = juce::jmap(res, 0.1f, 10.0f, 1.0f, 3.0f);
-                q = std::max(0.5f, qButter * qBoost);
+                // Butterworth (V1.5.7): gentle musical qBoost (1.0..2.2) with safe cap at Q=12
+                float theta   = pi * (2.0f * k + 1.0f) / (2.0f * st.filterOrder);
+                float qButter = 1.0f / (2.0f * std::sin(theta));
+                float qBoost  = juce::jmap(juce::jlimit(0.1f, 10.0f, res), 0.1f, 10.0f, 1.0f, 2.2f);
+                q = std::clamp(qButter * qBoost, 0.5f, 12.0f);
             }
             else if (m == 18)
             {
@@ -95,7 +93,22 @@ namespace TptFilter_DigitalPrecision
             }
 
             st.dpCoeffs[k].g = std::tan(sectionWd);
-            st.dpCoeffs[k].R = 1.0f / (2.0f * q);
+            const float baseR = 1.0f / (2.0f * q);
+            if (st.filterModel == 17 && st.filterType == 0)
+            {
+                // Vicanek-TPT matched LP correction eliminates BLT Nyquist cramping
+                const float wNyq = (static_cast<float>(st.sampleRate) * 0.5f) / sectionFreq;
+                const float d1 = 1.0f - wNyq * wNyq;
+                const float d2 = wNyq / q;
+                const float aNyq = 1.0f / std::sqrt(d1 * d1 + d2 * d2);
+                st.dpCoeffs[k].nyqMatch = aNyq;
+                st.dpCoeffs[k].R = baseR * (1.0f + aNyq);
+            }
+            else
+            {
+                st.dpCoeffs[k].nyqMatch = 0.0f;
+                st.dpCoeffs[k].R = baseR;
+            }
             st.dpCoeffs[k].h = 1.0f / (1.0f + 2.0f * st.dpCoeffs[k].R * st.dpCoeffs[k].g
                               + st.dpCoeffs[k].g * st.dpCoeffs[k].g);
 
@@ -141,6 +154,13 @@ namespace TptFilter_DigitalPrecision
                 else if (st.filterType == 1) out = bp;              // BP
                 else if (st.filterType == 2) out = hp + a2 * lp;   // HP Elliptic
                 else                         out = lp + hp;         // Notch
+            }
+            else if (st.filterModel == 17)
+            {
+                if      (st.filterType == 0) out = lp - st.dpCoeffs[stage].nyqMatch * hp; // Matched LP
+                else if (st.filterType == 1) out = 2.0f * cur_R * bp;                     // Unity-peak BP
+                else if (st.filterType == 2) out = hp;
+                else                         out = lp + hp;
             }
             else
             {

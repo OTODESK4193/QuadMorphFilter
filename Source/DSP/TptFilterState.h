@@ -19,6 +19,8 @@ struct BiquadCoeffs
     // LP出力: lp + alpha² * hp → 零点 fz = fp/alpha で完全ノッチ
     // 非Ellipticモデルは 1.0f（効果なし）
     float alpha = 1.0f;
+    // Model 17 (Butterworth V1.5.7) Vicanek-TPT matched LP correction
+    float nyqMatch = 0.0f;
 };
 
 struct TptFilterState

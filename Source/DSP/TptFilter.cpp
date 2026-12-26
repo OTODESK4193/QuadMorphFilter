@@ -289,7 +289,9 @@ void TptFilter::setResonance(float newResonance)
 
 void TptFilter::setType(int newType)
 {
-    if (state.filterType != newType && (state.filterModel == 5 || state.filterModel == 8 || state.filterModel == 11))
+    if (state.filterType != newType
+        && (state.filterModel == 5 || state.filterModel == 8
+            || state.filterModel == 11 || state.filterModel == 17))
         lastCutoff = -1.0f;
     state.filterType = newType;
 }
@@ -568,8 +570,6 @@ float TptFilter::processSample(int ch, float x)
     float comp = 1.0f;
     if (m == 4 || m == 5 || m == 6 || m == 16 || m == 26)
         comp = 1.0f + state.currentResVal * 0.1f;
-    else if (m == 15)
-        comp = 1.0f + 0.5f * state.ladderRes;
     else if (m == 7)
         comp = 1.0f + state.currentResVal * 0.15f;
     x *= comp;

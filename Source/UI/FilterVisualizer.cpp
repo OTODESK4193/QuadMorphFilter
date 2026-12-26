@@ -266,11 +266,13 @@ float FilterVisualizer::magnitudeFor(float freq, const Snapshot& sn)
         const float mm = (t == 0) ? comb_mag : (0.5f + 0.5f * comb_mag);
         mag = std::pow(mm, (float)stages);
     }
-    else if (modelIdx == 1 || modelIdx == 12 || modelIdx == 13)
+    else if (modelIdx == 1 || modelIdx == 12 || modelIdx == 13 || modelIdx == 15)
     {
-        // Moog (1) / CEM3320 (12) / SSM2040 (13): ZDF-NR 4-stage ladder + dedicated 2-pole
+        // Moog (1) / CEM3320 (12) / SSM2040 (13) / Jupiter IR3109 (15): ZDF-NR 4-stage ladder
         const float r_scale  = (modelIdx == 13) ? 4.8f : 4.5f;
-        const float bassComp = (modelIdx == 1) ? 0.45f : (modelIdx == 12) ? 0.20f : 0.30f;
+        const float bassComp = (modelIdx == 1) ? 0.45f
+                             : (modelIdx == 12) ? 0.20f
+                             : (modelIdx == 13) ? 0.30f : 0.55f;
         const float r_moog   = juce::jmap(juce::jlimit(0.1f, 10.0f, res), 0.1f, 10.0f, 0.0f, r_scale);
         if (slopeIdx == 0)
         {
@@ -297,37 +299,6 @@ float FilterVisualizer::magnitudeFor(float freq, const Snapshot& sn)
             else if (t == 3) mag *= (1.0f + w2 * w2);
             mag = std::pow(mag, (float)cascade);
             mag *= (1.0f + bassComp * r_sc);
-        }
-        mag = std::min(mag, 1000.0f);
-    }
-    else if (modelIdx == 15)
-    {
-        const float r_scale = (modelIdx == 13) ? 5.0f : 4.5f;
-        const float r_moog = juce::jmap(juce::jlimit(0.1f, 10.0f, res), 0.1f, 10.0f, 0.0f, r_scale);
-
-        if (slopeIdx == 0)
-        {
-            const float Q_eff = juce::jlimit(0.5f, 15.0f, 0.5f + r_moog * 2.5f);
-            const float den = std::sqrt(std::pow(1.0f - w2, 2.0f) + std::pow(w_norm / Q_eff, 2.0f));
-            mag = 1.0f / den;
-            if (t == 1) mag *= w_norm;
-            else if (t == 2) mag *= w2;
-            else if (t == 3) mag *= std::abs(1.0f - w2);
-            const float peak = (r_moog > 2.0f) ? (1.0f + (r_moog - 2.0f) * 0.8f) : 1.0f;
-            mag *= peak;
-        }
-        else
-        {
-            const int cascade = (slopeIdx == 1) ? 1 : (slopeIdx == 2) ? 2 : 4;
-            const float r_sc = r_moog * std::pow(0.7f, std::log2((float)cascade));
-            const float real_p = std::pow(1.0f - w2, 2.0f) - 4.0f * w2 + r_sc;
-            const float imag_p = 4.0f * w_norm * (1.0f - w2);
-            const float denom = std::max(std::sqrt(real_p * real_p + imag_p * imag_p), 0.005f);
-            mag = std::pow(1.0f / denom, (float)cascade);
-            if (t == 1) mag *= w2;
-            else if (t == 2) mag *= w2 * w2;
-            else if (t == 3) mag *= std::abs(1.0f - w2 * w2);
-            mag *= (1.0f + 0.5f * r_sc);
         }
         mag = std::min(mag, 1000.0f);
     }
@@ -529,8 +500,8 @@ float FilterVisualizer::magnitudeFor(float freq, const Snapshot& sn)
             if (modelIdx == 17)
             {
                 const float qButter = 1.0f / (2.0f * std::sin(theta));
-                const float qBoost = juce::jmap(juce::jlimit(0.1f, 10.0f, res), 0.1f, 10.0f, 1.0f, 3.0f);
-                stage_q = qButter * qBoost;
+                const float qBoost = juce::jmap(juce::jlimit(0.1f, 10.0f, res), 0.1f, 10.0f, 1.0f, 2.2f);
+                stage_q = std::clamp(qButter * qBoost, 0.5f, 12.0f);
             }
             else if (modelIdx == 18)
             {
@@ -573,6 +544,12 @@ float FilterVisualizer::magnitudeFor(float freq, const Snapshot& sn)
                 else if (t == 1) m = sw / den;
                 else if (t == 2) m = std::abs(sw2 - a2) / den;
                 else             m = std::abs(1.0f - sw2) / den;
+            }
+            else if (modelIdx == 17)
+            {
+                if (t == 1)      m *= (sw * sd); // unity-peak BP (2*R*bp)
+                else if (t == 2) m *= sw2;
+                else if (t == 3) m *= std::abs(1.0f - sw2);
             }
             else
             {

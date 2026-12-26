@@ -1802,6 +1802,122 @@ int main(int argc, char* argv[])
     }
 
     // ------------------------------------------------------------------------
+    // M15: Roland Jupiter IR3109 V2 (wide headroom + bassComp=0.55 + ZDF-NR)
+    // ------------------------------------------------------------------------
+    {
+        auto runM15 = [](float res, bool silence, double freq, double sr = 48000.0)
+        {
+            auto fp = std::make_unique<TptFilter>();
+            TptFilter& f = *fp;
+            f.prepare(sr, 128, 2);
+            f.setOsMode(1);
+            f.setModel(15);
+            f.setType(0);
+            f.setSlope(1);
+            f.setCutoff(1000.0f);
+            f.setResonance(res);
+            juce::AudioBuffer<float> warm(2, 128 * 40);
+            warm.clear();
+            processInBlocks(f, warm, 128);
+            f.reset();
+            juce::AudioBuffer<float> buf(2, 4096);
+            for (int i = 0; i < 4096; ++i)
+            {
+                const float s = silence ? 0.0f : static_cast<float>(0.3 * std::sin(2.0 * kPi * freq * i / sr));
+                buf.setSample(0, i, s);
+                buf.setSample(1, i, s);
+            }
+            processInBlocks(f, buf, 128);
+            return buf;
+        };
+
+        auto lowQ = runM15(0.5f, false, 80.0);
+        auto hiQ  = runM15(6.0f, false, 80.0);
+        auto oscA = runM15(10.0f, true, 0.0);
+        auto oscB = runM15(10.0f, true, 0.0);
+        const bool fin = bufferAllFinite(lowQ) && bufferAllFinite(hiQ) && bufferAllFinite(oscA)
+                      && bufferAllFinite(runM15(9.5f, false, 220.0, 192000.0));
+        double det = 0.0;
+        for (int i = 0; i < 4096; ++i)
+            det = std::max(det, static_cast<double>(std::abs(oscA.getSample(0, i) - oscB.getSample(0, i))));
+        const double bassDeltaDb = 20.0 * std::log10(
+            std::max(1e-9, calcRms(hiQ, 1024, 2048)) / std::max(1e-9, calcRms(lowQ, 1024, 2048)));
+        failures += reportResult("M15_JUPITER_IR3109_V2", fin && det == 0.0 && bassDeltaDb > -4.0,
+                                 "bassDelta=" + std::to_string(bassDeltaDb) + "dB detDiff=" + std::to_string(det));
+    }
+
+    // ------------------------------------------------------------------------
+    // M16: EDP Wasp CMOS V2 (ZDF-NR asymmetric CMOS + DC blocker)
+    // ------------------------------------------------------------------------
+    {
+        auto fp = std::make_unique<TptFilter>();
+        TptFilter& f = *fp;
+        f.prepare(48000.0, 128, 2);
+        f.setOsMode(1);
+        f.setModel(16);
+        f.setType(0);
+        f.setSlope(1);
+        f.setCutoff(1200.0f);
+        f.setResonance(8.0f);
+        juce::AudioBuffer<float> warm(2, 128 * 40);
+        warm.clear();
+        processInBlocks(f, warm, 128);
+        juce::AudioBuffer<float> buf(2, 8192);
+        for (int i = 0; i < 8192; ++i)
+        {
+            const float s = static_cast<float>(0.6 * std::sin(2.0 * kPi * 300.0 * i / 48000.0));
+            buf.setSample(0, i, s);
+            buf.setSample(1, i, s);
+        }
+        processInBlocks(f, buf, 128);
+        double dc = 0.0;
+        for (int i = 4096; i < 8192; ++i) dc += buf.getSample(0, i);
+        dc = std::abs(dc / 4096.0);
+        const bool pass = bufferAllFinite(buf) && dc < 0.02;
+        failures += reportResult("M16_WASP_CMOS_V2", pass,
+                                 "dcOffset=" + std::to_string(dc) + " peak=" + std::to_string(calcPeak(buf)));
+    }
+
+    // ------------------------------------------------------------------------
+    // M17: Butterworth V2 (Vicanek-TPT matched LP + unity-peak BP)
+    // ------------------------------------------------------------------------
+    {
+        auto runM17 = [](int type, int slope, float fc, float res, double freq)
+        {
+            auto fp = std::make_unique<TptFilter>();
+            TptFilter& f = *fp;
+            f.prepare(48000.0, 128, 2);
+            f.setOsMode(0);
+            f.setModel(17);
+            f.setType(type);
+            f.setSlope(slope);
+            f.setCutoff(fc);
+            f.setResonance(res);
+            juce::AudioBuffer<float> warm(2, 128 * 40);
+            warm.clear();
+            processInBlocks(f, warm, 128);
+            juce::AudioBuffer<float> buf(2, 4096);
+            for (int i = 0; i < 4096; ++i)
+            {
+                const float s = static_cast<float>(0.25 * std::sin(2.0 * kPi * freq * i / 48000.0));
+                buf.setSample(0, i, s);
+                buf.setSample(1, i, s);
+            }
+            processInBlocks(f, buf, 128);
+            return buf;
+        };
+
+        auto lp18 = runM17(0, 0, 12000.0f, 0.1f, 18000.0);
+        auto bp8  = runM17(1, 3, 1000.0f, 5.0f, 1000.0);
+        const double lp18Db = 20.0 * std::log10(std::max(1e-9, dftAmp(lp18.getReadPointer(0), 1024, 2560, 18000.0, 48000.0)) / 0.25);
+        const double bpPk   = calcPeak(bp8);
+        const bool pass = bufferAllFinite(lp18) && bufferAllFinite(bp8)
+                       && std::abs(lp18Db - (-7.83)) < 1.5 && bpPk < 5.0;
+        failures += reportResult("M17_BUTTERWORTH_V2", pass,
+                                 "lp18k=" + std::to_string(lp18Db) + "dB bp8Pk=" + std::to_string(bpPk));
+    }
+
+    // ------------------------------------------------------------------------
     // V1: Full 28-model Visualizer audit + 0 dB C1 continuity
     // ------------------------------------------------------------------------
     {
