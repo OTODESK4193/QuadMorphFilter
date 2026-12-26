@@ -141,12 +141,15 @@ struct TptFilterState
     float ap_inv[2][16] = {};
     float ap_out_prev[2] = {};
 
-    // ===== Kilo All-Pass =====
+    // ===== Kilo All-Pass (Model 11 V1.5.5: Disperser smoothing) =====
     float kilo_g[16] = {};
+    float kilo_target_g[16] = {};
     float kilo_R[16] = {};
     float kilo_h[16] = {};
     float kilo_s1[16][2] = {};
     float kilo_s2[16][2] = {};
+    float kiloSmoothCoef = 0.01f;
+    bool  kiloHasPrevG = false;
 
     // ===== Digital Precision =====
     std::array<BiquadCoeffs, 8> dpCoeffs{};
@@ -206,19 +209,54 @@ struct TptFilterState
     float aa_s1[8][2] = {};
     float aa_s2[8][2] = {};
 
-    // ===== FDN Reverb =====
-    // prepare() で sampleRate * 4 (最大 OS 4x) の Cave プリセット
-    // (120 ms * 1.911) を収容できる最小の 2 の冪乗サイズへ事前確保する。
-    // オーディオコールバック内では一切確保しない。
+    // ===== FDN Reverb (Model 10 V1.5.5: 8-line FWHT + Givens time-varying matrix) =====
+    // Inspired by Ambience's MatModStream + Kronecker Givens butterfly (Schlecht & Habets).
+    static constexpr int kFdnLines = 8;
+    static constexpr int kFdnRotStreams = 12; // 3 stages (stride 1/2/4) x 4 pairs
+    static constexpr int kFdnMatCtrlInterval = 16;
     static constexpr int kMinFdnBufSize = 16384;
-    static constexpr float kFdnMaxDelaySec = 0.120f * 1.911f;
+    static constexpr float kFdnMaxDelaySec = 0.120f * 1.98f;
+    static constexpr float fdnDelayRatios[kFdnLines] = {
+        1.0f, 1.313f, 1.637f, 1.911f, 1.073f, 1.229f, 1.471f, 1.777f
+    };
+
+    struct FdnModStream
+    {
+        uint32_t rngState = 1u;
+        float lp1 = 0.0f;
+        float lp2 = 0.0f;
+        float coeff = 0.01f;
+        float gain = 1.0f;
+
+        float tickControl() noexcept
+        {
+            rngState ^= rngState << 13;
+            rngState ^= rngState >> 17;
+            rngState ^= rngState << 5;
+            const float u = static_cast<float>(static_cast<int32_t>(rngState)) * (1.0f / 2147483648.0f);
+            lp1 += coeff * (u - lp1);
+            lp2 += coeff * (lp1 - lp2);
+            const float x = gain * lp2 * (1.0f / 1.15f);
+            return 1.15f * x / std::sqrt(1.0f + x * x);
+        }
+    };
 
     std::vector<float> fdnBuffer;
     int   fdnBufSize = 0;
     int   fdnBufMask = 0;
-    int   fdnWriteIdx[4][2] = {};
-    float fdn_ap_state[4][2] = {};
-    float fdnDelayTimes[4] = { 1.0f, 1.313f, 1.637f, 1.911f };
+    int   fdnWriteIdx[kFdnLines][2] = {};
+    float fdnLpState[kFdnLines][2] = {};
+    float fdnDampAlpha[4] = { 0.35f, 0.55f, 0.78f, 0.18f }; // SR-invariant (Room/Hall/Cave/Plate)
+    FdnModStream fdnMatStreams[2][kFdnRotStreams];
+    float fdnMatCosFrom[2][kFdnRotStreams] = {};
+    float fdnMatCosTo[2][kFdnRotStreams]   = {};
+    float fdnMatSinFrom[2][kFdnRotStreams] = {};
+    float fdnMatSinTo[2][kFdnRotStreams]   = {};
+    float fdnMatCos[2][kFdnRotStreams]     = {};
+    float fdnMatSin[2][kFdnRotStreams]     = {};
+    int   fdnMatCtrlCounter[2] = {};
+    float fdnDelayLfoPhase[2][kFdnLines] = {};
+    float fdnDelayLfoInc[kFdnLines] = {};
 
     float* fdnLinePtr(int line, int ch) noexcept
     {
@@ -229,12 +267,6 @@ struct TptFilterState
     {
         return fdnBuffer.data() + static_cast<size_t>((line * 2 + ch) * fdnBufSize);
     }
-
-    // ===== FDN Reverb: Per-delay LP ダンピング =====
-    // 各遅延ライン内の 1極 LP フィルター状態変数。
-    // y[n] = (1-damp_a)*x[n] + damp_a*y[n-1] で高周波を吸収し
-    // 実空間の周波数依存吸収（空気・素材）を模倣する。
-    float fdnLpState[4][2] = {};
 
     // ===== TB-303 Coupled Diode Ladder (18nF/33nF + 160Hz FB HPF) =====
     float diode_g1 = 0.0f;       // Stage 1 integrator gain (33/18 * g_base)
@@ -265,12 +297,10 @@ struct TptFilterState
     float rmsCoef = 0.005f;    // デフォルト = 44.1kHz 相当
     float agcCoef = 0.0005f;   // デフォルト = 44.1kHz 相当
 
-    // ===== Wavefolder ADAA (Model 9) =====
-    // 1次 ADAA: f(x) = sin(x)、F1(x) = -cos(x)
-    // double 精度必須: float では特異点付近の差分商で量子化ノイズが可聴域に現れる。
-    // wf_F_z1 の厳密な初期値は -cos(0) = -1.0 だが、
-    // 無音スタート時は |dx| < THRESHOLD で Taylor フォールバックが機能するため実用上問題なし。
-    // 各カスケード段（最大 8 段）× 各チャンネル（2ch）分を確保。
-    double wf_x_z1[8][2] = {};   // 前サンプルの fold 入力 x[n-1]
-    double wf_F_z1[8][2] = {};   // 前サンプルの F1(x[n-1]) = -cos(x[n-1])
+    // ===== Wavefolder 2nd-order ADAA (Model 9 V1.5.5) =====
+    // f(x) = sin(x + b) - sin(b), F1(x) = -cos(x + b) - sin(b)*x, F2(x) = -sin(x + b) - 0.5*sin(b)*x^2
+    // Double precision prevents difference-quotient cancellation noise.
+    double wf_x_z1[8][2] = {};
+    double wf_x_z2[8][2] = {};
+    double wf_g_z1[8][2] = {};
 };

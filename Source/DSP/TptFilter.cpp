@@ -32,17 +32,17 @@ void TptFilter::prepare(double newSampleRate, int samplesPerBlock, int numChanne
     lastRes = targetRes;
     state.currentResVal = targetRes;
 
-    // ===== FDN バッファの動的事前確保 (OS 4x 最大時にも対応) =====
-    // Cave (120ms) x 遅延比最大 1.911 x (host SR * 4) を収容できる最小の 2 の冪乗。
+    // ===== FDN バッファの動的事前確保 (OS 4x 最大時・8ラインにも対応) =====
+    // Cave (120ms) x 遅延比・ステレオ余裕 (1.98) x (host SR * 4) を収容できる最小の 2 の冪乗。
     const double maxEffectiveRate = newSampleRate * 4.0;
-    const int neededSamples = static_cast<int>(std::ceil(maxEffectiveRate * TptFilterState::kFdnMaxDelaySec)) + 16;
+    const int neededSamples = static_cast<int>(std::ceil(maxEffectiveRate * TptFilterState::kFdnMaxDelaySec)) + 64;
     int newFdnSize = TptFilterState::kMinFdnBufSize;
     while (newFdnSize < neededSamples)
         newFdnSize <<= 1;
 
     state.fdnBufSize = newFdnSize;
     state.fdnBufMask = newFdnSize - 1;
-    state.fdnBuffer.assign(static_cast<size_t>(4 * 2 * newFdnSize), 0.0f);
+    state.fdnBuffer.assign(static_cast<size_t>(TptFilterState::kFdnLines * 2 * newFdnSize), 0.0f);
 
     // ===== SR 依存タイムコンスタント係数の初期化 =====
     lastCoeffRate = 0.0;
@@ -95,6 +95,35 @@ void TptFilter::updateRateDependentCoeffs(double effectiveRate)
     state.combDelayCoef = 1.0f - std::exp(-1.0f / (0.004f * sr));
     state.combDampWarmAlpha = std::exp(-juce::MathConstants<float>::twoPi * 4500.0f / sr);
     state.combDampMetalAlpha = std::exp(-juce::MathConstants<float>::twoPi * 14000.0f / sr);
+
+    // ----- FDN Reverb (Model 10 V1.5.5: SR-invariant damping + modulation) -----
+    static constexpr float kFdnDampHz[4] = { 6500.0f, 3800.0f, 1800.0f, 11000.0f };
+    for (int p = 0; p < 4; ++p)
+        state.fdnDampAlpha[p] = std::exp(-juce::MathConstants<float>::twoPi * kFdnDampHz[p] / sr);
+
+    static constexpr float kFdnLfoHz[TptFilterState::kFdnLines] = {
+        0.19f, 0.27f, 0.34f, 0.43f, 0.51f, 0.62f, 0.71f, 0.83f
+    };
+    for (int i = 0; i < TptFilterState::kFdnLines; ++i)
+        state.fdnDelayLfoInc[i] = kFdnLfoHz[i] / sr;
+
+    // Control-rate smoothed random streams (golden-ratio rates in 0.05..0.30 Hz)
+    const float ctrlRate = sr / static_cast<float>(TptFilterState::kFdnMatCtrlInterval);
+    for (int ch = 0; ch < 2; ++ch)
+    {
+        for (int k = 0; k < TptFilterState::kFdnRotStreams; ++k)
+        {
+            const float rateHz = 0.05f + 0.25f * std::fmod(static_cast<float>(k + ch * 12) * 0.6180339887f, 1.0f);
+            const float a = 1.0f - std::exp(-juce::MathConstants<float>::twoPi * rateHz / std::max(1.0f, ctrlRate));
+            // 2-stage 1-pole LP output variance = a / (2 - a) * var(U[-1,1]) where var(U)=1/3
+            const float stdEst = std::sqrt(std::max(1.0e-6f, (a * a) / ((2.0f - a) * 3.0f)));
+            state.fdnMatStreams[ch][k].coeff = a;
+            state.fdnMatStreams[ch][k].gain = 0.60f / stdEst;
+        }
+    }
+
+    // ----- Disperser (Model 11 V1.5.5: per-sample g smoothing, tau = 3 ms) -----
+    state.kiloSmoothCoef = 1.0f - std::exp(-1.0f / (0.003f * sr));
 }
 
 // ==========================================
@@ -141,14 +170,34 @@ void TptFilter::reset()
         state.zp_fc[stage] = 1000.0f; state.zp_q[stage] = 0.707f;
     }
 
-    // FDN Reverb
+    // FDN Reverb (Model 10 V1.5.5: 8 lines + Givens random modulation)
     std::fill(state.fdnBuffer.begin(), state.fdnBuffer.end(), 0.0f);
-    for (int s = 0; s < 4; ++s)
-        for (int ch = 0; ch < 2; ++ch) {
+    for (int ch = 0; ch < 2; ++ch)
+    {
+        for (int s = 0; s < TptFilterState::kFdnLines; ++s)
+        {
             state.fdnWriteIdx[s][ch] = 0;
-            state.fdn_ap_state[s][ch] = 0.0f;
             state.fdnLpState[s][ch] = 0.0f;
+            state.fdnDelayLfoPhase[ch][s] = static_cast<float>(s) / static_cast<float>(TptFilterState::kFdnLines)
+                + static_cast<float>(ch) * 0.31f;
         }
+        state.fdnMatCtrlCounter[ch] = 0;
+        for (int k = 0; k < TptFilterState::kFdnRotStreams; ++k)
+        {
+            uint32_t seed = 0x9E3779B9u * static_cast<uint32_t>(k + ch * 16 + 1);
+            if (seed == 0u) seed = 1u;
+            state.fdnMatStreams[ch][k].rngState = seed;
+            state.fdnMatStreams[ch][k].lp1 = 0.0f;
+            state.fdnMatStreams[ch][k].lp2 = 0.0f;
+            state.fdnMatCosFrom[ch][k] = 1.0f;
+            state.fdnMatCosTo[ch][k]   = 1.0f;
+            state.fdnMatSinFrom[ch][k] = 0.0f;
+            state.fdnMatSinTo[ch][k]   = 0.0f;
+            state.fdnMatCos[ch][k]     = 1.0f;
+            state.fdnMatSin[ch][k]     = 0.0f;
+        }
+    }
+    state.kiloHasPrevG = false;
 
     // 決定論的ノイズシード初期化
     state.noiseRng[0] = 0x13579BDFu;
@@ -184,11 +233,12 @@ void TptFilter::reset()
         state.diodeHpfS[ch] = 0.0f;
     }
 
-    // Wavefolder ADAA (Model 9): wf_F_z1 の厳密な初期値は -cos(0) = -1.0
+    // Wavefolder 2nd-order ADAA (Model 9 V1.5.5)
     for (int s = 0; s < 8; ++s)
         for (int c = 0; c < 2; ++c) {
             state.wf_x_z1[s][c] = 0.0;
-            state.wf_F_z1[s][c] = -1.0;
+            state.wf_x_z2[s][c] = 0.0;
+            state.wf_g_z1[s][c] = 0.0;
         }
 
     // lastCutoff = -1.0f は強制再計算センチネル。lastRes は常に正値で初期化する。
@@ -214,6 +264,10 @@ void TptFilter::setModel(int newModel)
     {
         state.combDelaySmoothed[0] = 0.0f;
         state.combDelaySmoothed[1] = 0.0f;
+    }
+    else if (newModel == 11)
+    {
+        state.kiloHasPrevG = false;
     }
     lastCutoff = -1.0f;
     // Auto モードではモデルごとに最適な OS ファクターへ切り替える。
@@ -507,9 +561,9 @@ float TptFilter::processSample(int ch, float x)
     const int m = state.filterModel;
 
     // ===== 共通前処理: comp =====
-    // Model 0 (Clean SVF), Model 1 (Moog: 内部ベース補正あり), Model 2 (TB-303: 内部ドライブあり) は除外
+    // Model 0, 1, 2, 3, 9 (Drive direct), 11 (Disperser unity) は除外
     float comp = 1.0f;
-    if (m == 4 || m == 5 || m == 6 || m == 9 || m == 11 || m == 16 || m == 26)
+    if (m == 4 || m == 5 || m == 6 || m == 16 || m == 26)
         comp = 1.0f + state.currentResVal * 0.1f;
     else if (m == 12 || m == 13 || m == 15)
         comp = 1.0f + 0.5f * state.ladderRes;

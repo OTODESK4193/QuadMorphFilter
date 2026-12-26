@@ -5,7 +5,7 @@
 #include "../PluginProcessor.h"
 
 #ifndef QUADMORPH_VERSION
- #define QUADMORPH_VERSION "1.5.4"
+ #define QUADMORPH_VERSION "1.5.5"
 #endif
 
 namespace

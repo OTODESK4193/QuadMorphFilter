@@ -4,6 +4,36 @@ MITOSIS の開発・検証方式に準拠し、実測ログ（`verification/`）
 
 ---
 
+## V1.5.5（2026-12-26、Windows x64 / MSVC 19.51 / Ninja / JUCE 9.0.4）
+
+### 変更対象
+- **Model 9（Wavefolder・案 9-B + `HVSE` ADAA 知見）**:
+  - `double` 精度の **2 次 ADAA `sin(x + b) - sin(b)`**（`F1 = -cos(x+b)-sin(b)x`, `F2 = -sin(x+b)-0.5*sin(b)x^2`）へ刷新。`HVSE` 式の 2 階微分テイラーフォールバック（`dx^2/24 * cos`）＋ Parker の三角折り返し極限（`x0 ~ x2`）で特異点と情報落ちを防止。
+  - 多段折り返しゲインを根本修正（旧 `fold_gain^(1/N)` は `8x` で `1.334 < pi/2` となり折り返さなかった）→ 段 0 は `1.0..7.5`、段 1+ は `1.0..2.35`（`> pi/2`）に設定し、`Type` 別バイアス `{0.06, 0.00, 0.12, 0.04}` で West Coast 風の倍音バリエーションを付与。余分な `comp` を除去。
+- **Model 10（FDN Reverb・案 10-C + `Ambience` FDN 知見）**:
+  - **8 遅延ライン**（先頭 4 本の遅延比 `{1.0, 1.313, 1.637, 1.911}` を維持し Issue #4/#6 テスト互換を確保、追加 4 本 `{1.073, 1.229, 1.471, 1.777}`）＋ **正規化 8×8 FWHT** ＋ **`Ambience` 由来の 3 段 Givens 時間変動ユニタリ回転（制御レート 16 smp、決定論的平滑ランダム源 `±0.10 rad`）** へ全面拡張。
+  - **ステートレス 3 次 Lagrange 補間**＋ 非同期サイン遅延モジュレーション（`fb` 連動）、**SR 非依存ダンピング LP**（Room `6.5 kHz` / Hall `3.8 kHz` / Cave `1.8 kHz` / Plate `11 kHz`）、R チャンネル遅延デコリレーション＋左右直交 Hadamard 出力タップ、**エネルギー正規化入力 `sqrt(1 - fb^2)`**（`fb=0.98` で従来比 `+20 dB`）＋安全ソフトリミッター `2*tanh(0.5*x)`。
+- **Model 11（Phase Shift / Disperser・案 11-B）**:
+  - `Spread = 0` 付近で全段を `fc` に集中・高 Q 化（`Q: 3.2 -> 0.95`）し、`Spread` 上昇で `±1.6 oct` へ拡散する直感的 Disperser チューニングへ刷新。`kiloSmoothCoef`（`τ = 3 ms`）によるサンプル単位 `g` スムージングを追加、`comp` を除去。
+- **UI / Visualizer 同期**: `FilterPanel.cpp`（Model 9/10/11 説明更新）、`FilterVisualizer.cpp`（Model 9 余分ブースト除去、Model 10 全 8 ライン＋SR 非依存ダンピング LP 応答、Model 11 実音通りの **`0 dB` フラット描画＋分散位置ガイドティック**）。
+
+### 静的スキャン（`Tools/static_scan.py`）
+- `String::formatted.*%s` : **0**
+- `UI non-ASCII literals` : **0**
+
+### ビルド・スモーク検証・デプロイ結果
+- `build.ps1 -SetVersion 1.5.5 -SkipCopy -BuildTests`：**`BUILD_EXIT=0`**（新規 `/W4` 警告 **0**。既存警告のみ）。
+- Standalone 4 秒スモーク起動：**`SMOKE_EXITED_EARLY=False RESPONDING=True`**
+- `dist\latest\Quad-Morph Filter.exe`：`7,883,776 B` / `FileVersion=1.5.5`
+- `dist\latest\Quad-Morph Filter.vst3`：`7,434,240 B` / `FileVersion=1.5.5`
+- `C:\Program Files\Common Files\VST3\Quad-Morph Filter.vst3`：`7,434,240 B` / `FileVersion=1.5.5`（`ROBOCOPY_EXIT=1`）
+
+### 単体テスト（`QuadMorphFilterTests.exe`）— 保留（OS 側ブロック）
+- `M9_WAVEFOLDER_ADAA2_V2`、`M10_FDN_8LINE_GIVENS_V2`、`M11_DISPERSER_V2` を追加しリンク完了（`7,392,768 B`、全 26 テスト）。
+- V1.5.3 / V1.5.4 同様に Windows 側で `Access is denied` となるため自動実行はスキップ（回避行為なし）。ユーザー側での手動実行後に生数値を追記する。
+
+---
+
 ## V1.5.4（2026-12-26、Windows x64 / MSVC 19.51 / Ninja / JUCE 9.0.4）
 
 ### 変更対象

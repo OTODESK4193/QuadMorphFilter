@@ -244,8 +244,6 @@ float FilterVisualizer::magnitudeFor(float freq, const Snapshot& sn)
         mag = std::pow(m, (float)stages);
         if (modelIdx == 4 || modelIdx == 16)
             mag *= (1.0f + res * 0.1f);
-        if (modelIdx == 9)
-            mag *= juce::jmap(juce::jlimit(0.1f, 10.0f, res), 0.1f, 10.0f, 1.0f, 5.0f);
     }
     else if (modelIdx == 23)
     {
@@ -464,9 +462,12 @@ float FilterVisualizer::magnitudeFor(float freq, const Snapshot& sn)
     }
     else if (modelIdx == 10)
     {
-        // FDN Reverb: SVF プリフィルター × FDN コム応答
+        // FDN Reverb V1.5.5: 8 delay lines + SR-invariant damping LP response
         static constexpr float base_ms_tab[4] = { 20.0f, 60.0f, 120.0f, 30.0f };
-        const float base_ms_vis = base_ms_tab[juce::jlimit(0, 3, slopeIdx)];
+        static constexpr float damp_hz_tab[4] = { 6500.0f, 3800.0f, 1800.0f, 11000.0f };
+        const int pidx = juce::jlimit(0, 3, slopeIdx);
+        const float base_ms_vis = base_ms_tab[pidx];
+        const float damp_hz = damp_hz_tab[pidx];
 
         const float d_svf = 1.0f / 1.2f;
         const float den_svf = std::sqrt(std::pow(1.0f - w2, 2.0f) + std::pow(w_norm * d_svf, 2.0f));
@@ -475,74 +476,27 @@ float FilterVisualizer::magnitudeFor(float freq, const Snapshot& sn)
         if (t == 0)      svf_mag = 1.0f / den_svf;
         else if (t == 1) svf_mag = (w_norm * d_svf) / den_svf;
         else if (t == 2) svf_mag = w2 / den_svf;
-        else             svf_mag = 1.0f;   // Open: 全帯域通過
+        else             svf_mag = 1.0f;
 
         const float fb_fdn = juce::jmap(juce::jlimit(0.1f, 10.0f, res), 0.1f, 10.0f, 0.0f, 0.98f);
         const float baseD = base_ms_vis / 1000.0f;
-        static constexpr float fdnRatios[4] = { 1.0f, 1.313f, 1.637f, 1.911f };
+        const std::complex<float> hLp = 1.0f / std::complex<float>(1.0f, freq / damp_hz);
         float fdn_mag = 0.0f;
-        for (int line = 0; line < 4; ++line)
+        for (int line = 0; line < TptFilterState::kFdnLines; ++line)
         {
-            const float wD = 2.0f * juce::MathConstants<float>::pi * freq * (baseD * fdnRatios[line]);
-            fdn_mag += 1.0f / std::sqrt(juce::jmax(0.001f,
-                1.0f + fb_fdn * fb_fdn - 2.0f * fb_fdn * std::cos(wD)));
+            const float wD = 2.0f * juce::MathConstants<float>::pi * freq * (baseD * TptFilterState::fdnDelayRatios[line]);
+            const std::complex<float> zD(std::cos(wD), -std::sin(wD));
+            fdn_mag += 1.0f / std::max(0.02f, std::abs(std::complex<float>(1.0f, 0.0f) - fb_fdn * hLp * zD));
         }
-        fdn_mag *= 0.25f;
+        fdn_mag *= 0.125f;
 
         mag = svf_mag * (0.6f + fdn_mag * 0.4f);
     }
     else if (modelIdx == 11)
     {
-        // Phase Shift: 各段の中心周波数を DSP と同じスプレッドで並べる
-        static constexpr float randOffsets[16] = {
-             0.000f,  0.618f, -0.382f,  0.854f,
-            -0.146f,  0.472f, -0.764f,  0.236f,
-             0.944f, -0.528f,  0.090f, -0.910f,
-             0.708f, -0.292f,  0.562f, -0.438f
-        };
-        const int stages = (slopeIdx == 0) ? 2 : (slopeIdx == 1) ? 4 : (slopeIdx == 2) ? 8 : 16;
-        const float spread = juce::jmap(juce::jlimit(0.1f, 10.0f, res), 0.1f, 10.0f, 0.0f, 2.5f);
-        const float q = 0.5f + (spread * 2.0f);
-        const float d_ap = 1.0f / q;
-
-        float mag_total = 1.0f;
-        for (int k = 0; k < stages; ++k)
-        {
-            float st_fc = freqLimit;
-            switch (t)
-            {
-                case 0:
-                {
-                    const float off = (stages > 1) ? ((float)k / (float)(stages - 1)) * 2.0f - 1.0f : 0.0f;
-                    st_fc = freqLimit + off * freqLimit * spread * 0.5f;
-                    break;
-                }
-                case 1:
-                {
-                    const float off = (stages > 1) ? ((float)k / (float)(stages - 1)) * 2.0f - 1.0f : 0.0f;
-                    st_fc = freqLimit * std::pow(2.0f, off * spread);
-                    break;
-                }
-                case 2:
-                {
-                    const float sign = (k % 2 == 0) ? 1.0f : -1.0f;
-                    const float magK = (stages > 1)
-                        ? (float)((k / 2) + 1) / (float)((stages + 1) / 2) : 0.0f;
-                    st_fc = freqLimit * std::pow(2.0f, sign * magK * spread);
-                    break;
-                }
-                default:
-                    st_fc = freqLimit * std::pow(2.0f, randOffsets[k % 16] * spread);
-                    break;
-            }
-            st_fc = juce::jlimit(20.0f, 20000.0f, st_fc);
-            const float sw = freq / st_fc;
-            const float sw2_k = sw * sw;
-            const float den_k = std::sqrt(std::pow(1.0f - sw2_k, 2.0f) + std::pow(sw * d_ap, 2.0f));
-            const float bp_k = (1.0f / den_k) * sw;
-            mag_total *= (1.0f + std::pow(bp_k, 1.2f) * res * 0.1f);
-        }
-        mag = mag_total;
+        // Phase Shift / Disperser: true all-pass magnitude is strictly flat 0 dB.
+        // Stage dispersion positions are drawn as guide ticks on the 0 dB line.
+        mag = 1.0f;
     }
     else if (modelIdx >= 17 && modelIdx <= 20)
     {
@@ -1022,6 +976,59 @@ void FilterVisualizer::paint(juce::Graphics& g)
     //    LFO が掛かっていると三角がそのまま動くので、変調量が一目で分かる。
     // ======================================================================
     drawCutoffMarkers(g, plot);
+
+    // Honest dispersion guide ticks on the 0 dB line for Model 11 (flat-magnitude all-pass)
+    {
+        static constexpr float randOffsets[16] = {
+             0.000f,  0.618f, -0.382f,  0.854f,
+            -0.146f,  0.472f, -0.764f,  0.236f,
+             0.944f, -0.528f,  0.090f, -0.910f,
+             0.708f, -0.292f,  0.562f, -0.438f
+        };
+        const float y0 = dbToY(0.0f, plot);
+        for (int i = 0; i < 4; ++i)
+        {
+            const auto& sn = snap[(size_t)i];
+            if (!sn.enabled || sn.model != 11) continue;
+            const auto col = QMColors::filterColour(i).withAlpha(0.35f + 0.55f * juce::jlimit(0.0f, 1.0f, sn.weight));
+            g.setColour(col);
+            const int stages = (sn.slope == 0) ? 2 : (sn.slope == 1) ? 4 : (sn.slope == 2) ? 8 : 16;
+            const float spreadNorm = juce::jlimit(0.0f, 1.0f, juce::jmap(sn.res, 0.1f, 10.0f, 0.0f, 1.0f));
+            const float spreadOct = spreadNorm * 1.6f;
+            const float tickH = juce::jmap(spreadNorm, 0.0f, 1.0f, 16.0f, 7.0f);
+            for (int k = 0; k < stages; ++k)
+            {
+                float sfc = sn.cutoff;
+                switch (sn.type)
+                {
+                    case 0:
+                    {
+                        const float off = (stages > 1) ? (static_cast<float>(k) / static_cast<float>(stages - 1)) * 2.0f - 1.0f : 0.0f;
+                        sfc = sn.cutoff + off * sn.cutoff * spreadNorm * 0.65f;
+                        break;
+                    }
+                    case 1:
+                    {
+                        const float off = (stages > 1) ? (static_cast<float>(k) / static_cast<float>(stages - 1)) * 2.0f - 1.0f : 0.0f;
+                        sfc = sn.cutoff * std::pow(2.0f, off * spreadOct);
+                        break;
+                    }
+                    case 2:
+                    {
+                        const float sign = ((k & 1) == 0) ? 1.0f : -1.0f;
+                        const float magK = (stages > 1) ? static_cast<float>((k / 2) + 1) / static_cast<float>((stages + 1) / 2) : 0.0f;
+                        sfc = sn.cutoff * std::pow(2.0f, sign * magK * spreadOct);
+                        break;
+                    }
+                    default:
+                        sfc = sn.cutoff * std::pow(2.0f, randOffsets[k % 16] * spreadOct);
+                        break;
+                }
+                const float tx = freqToX(juce::jlimit(kFreqMin, kFreqMax, sfc), plot);
+                g.drawLine(tx, y0 - tickH, tx, y0 + tickH, 1.25f);
+            }
+        }
+    }
 
     drawLegend(g, bounds.reduced(12.0f, 8.0f));
 }

@@ -1565,6 +1565,142 @@ int main(int argc, char* argv[])
     }
 
     // ------------------------------------------------------------------------
+    // M9: Model 9 Wavefolder V2 (2nd-order ADAA + multi-stage folding richness)
+    // ------------------------------------------------------------------------
+    {
+        auto runM9 = [](int type, int slope, float res, double freq)
+        {
+            auto fp = std::make_unique<TptFilter>();
+            TptFilter& f = *fp;
+            f.prepare(48000.0, 128, 2);
+            f.setOsMode(2); // 4x OS (default Auto)
+            f.setModel(9);
+            f.setType(type);
+            f.setSlope(slope);
+            f.setCutoff(12000.0f);
+            f.setResonance(res);
+            juce::AudioBuffer<float> warm(2, 128 * 30);
+            warm.clear();
+            processInBlocks(f, warm, 128);
+            juce::AudioBuffer<float> buf(2, 4096);
+            for (int i = 0; i < 4096; ++i)
+            {
+                const float s = static_cast<float>(0.6 * std::sin(2.0 * kPi * freq * i / 48000.0));
+                buf.setSample(0, i, s);
+                buf.setSample(1, i, s);
+            }
+            processInBlocks(f, buf, 128);
+            return buf;
+        };
+
+        auto f1 = runM9(0, 0, 10.0f, 200.0);
+        auto f8 = runM9(0, 3, 10.0f, 200.0); // 8x folds must genuinely fold (more harmonics than low drive)
+        auto f8Low = runM9(0, 3, 0.5f, 200.0);
+        bool allFin = bufferAllFinite(f1) && bufferAllFinite(f8) && bufferAllFinite(f8Low);
+        for (int t = 0; t < 4; ++t)
+            if (!bufferAllFinite(runM9(t, 2, 8.0f, 330.0))) allFin = false;
+
+        // Measure 5th + 7th harmonic ratio on 8x folds (high drive vs low drive)
+        auto harmRatio = [](const juce::AudioBuffer<float>& b)
+        {
+            const double h1 = std::max(1e-9, dftAmp(b.getReadPointer(0), 1024, 2560, 200.0, 48000.0));
+            const double h5 = dftAmp(b.getReadPointer(0), 1024, 2560, 1000.0, 48000.0);
+            const double h7 = dftAmp(b.getReadPointer(0), 1024, 2560, 1400.0, 48000.0);
+            return (h5 + h7) / h1;
+        };
+        const double hrLow = harmRatio(f8Low);
+        const double hrHigh = harmRatio(f8);
+
+        const bool pass = allFin && hrHigh > hrLow * 2.0 && hrHigh > 0.1;
+        std::ostringstream oss;
+        oss << std::fixed << std::setprecision(4)
+            << "fold8Harm(low/high)=" << hrLow << "/" << hrHigh
+            << " finite=" << (allFin ? 1 : 0);
+        failures += reportResult("M9_WAVEFOLDER_ADAA2_V2", pass, oss.str());
+    }
+
+    // ------------------------------------------------------------------------
+    // M10: Model 10 8-line FDN Reverb V2 (Givens rot + stereo + energy norm)
+    // ------------------------------------------------------------------------
+    {
+        auto runM10 = [](double sr, int slope, float res)
+        {
+            auto fp = std::make_unique<TptFilter>();
+            TptFilter& f = *fp;
+            f.prepare(sr, 256, 2);
+            f.setOsMode(1); // Auto 2x OS
+            f.setModel(10);
+            f.setType(3); // Open
+            f.setSlope(slope);
+            f.setCutoff(1000.0f);
+            f.setResonance(res);
+            juce::AudioBuffer<float> warm(2, 256 * 12);
+            warm.clear();
+            processInBlocks(f, warm, 256);
+            f.reset();
+            juce::AudioBuffer<float> buf(2, 16384);
+            buf.clear();
+            buf.setSample(0, 0, 0.8f);
+            buf.setSample(1, 0, 0.8f);
+            processInBlocks(f, buf, 256);
+            return buf;
+        };
+
+        auto hall48 = runM10(48000.0, 1, 9.5f); // long decay, check stereo & non-collapsed level
+        auto plate96 = runM10(96000.0, 3, 8.0f);
+        const bool allFin = bufferAllFinite(hall48) && bufferAllFinite(plate96);
+        const double tailRms = calcRms(hall48, 4096, 8192);
+        double lrDiff = 0.0;
+        for (int i = 2000; i < 12000; ++i)
+            lrDiff = std::max(lrDiff, static_cast<double>(std::abs(hall48.getSample(0, i) - hall48.getSample(1, i))));
+
+        const bool pass = allFin && tailRms > 0.005 && lrDiff > 0.01;
+        std::ostringstream oss;
+        oss << std::fixed << std::setprecision(4)
+            << "hall9.5TailRms=" << tailRms << " stereoLrDiff=" << lrDiff
+            << " finite=" << (allFin ? 1 : 0);
+        failures += reportResult("M10_FDN_8LINE_GIVENS_V2", pass, oss.str());
+    }
+
+    // ------------------------------------------------------------------------
+    // M11: Model 11 Disperser V2 (flat 0 dB magnitude + smooth sweep + viz)
+    // ------------------------------------------------------------------------
+    {
+        auto fp = std::make_unique<TptFilter>();
+        TptFilter& f = *fp;
+        f.prepare(48000.0, 128, 2);
+        f.setOsMode(0);
+        f.setModel(11);
+        f.setType(1); // Log
+        f.setSlope(3); // 16 stages
+        f.setCutoff(1000.0f);
+        f.setResonance(0.2f); // Focused laser zap Q
+        juce::AudioBuffer<float> warm(2, 128 * 30);
+        warm.clear();
+        processInBlocks(f, warm, 128);
+        juce::AudioBuffer<float> buf(2, 4096);
+        for (int i = 0; i < 4096; ++i)
+        {
+            const float s = static_cast<float>(0.25 * std::sin(2.0 * kPi * 1000.0 * i / 48000.0));
+            buf.setSample(0, i, s);
+            buf.setSample(1, i, s);
+        }
+        processInBlocks(f, buf, 128);
+        const double outAmp = dftAmp(buf.getReadPointer(0), 1024, 2560, 1000.0, 48000.0);
+        const double gainDb = 20.0 * std::log10(std::max(1e-9, outAmp) / 0.25);
+
+        FilterVisualizer::Snapshot s11{ true, 11, 3, 1, 1000.0f, 0.2f, 1.0f, 48000.0f };
+        const float vizMag = FilterVisualizer::magnitudeFor(1000.0f, s11);
+
+        const bool pass = bufferAllFinite(buf) && std::abs(gainDb) < 1.5 && std::abs(vizMag - 1.0f) < 1e-5f;
+        std::ostringstream oss;
+        oss << std::fixed << std::setprecision(3)
+            << "apGain@1k=" << gainDb << "dB vizMag=" << vizMag
+            << " finite=" << (bufferAllFinite(buf) ? 1 : 0);
+        failures += reportResult("M11_DISPERSER_V2", pass, oss.str());
+    }
+
+    // ------------------------------------------------------------------------
     // V1: Full 28-model Visualizer audit + 0 dB C1 continuity
     // ------------------------------------------------------------------------
     {

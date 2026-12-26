@@ -1,67 +1,80 @@
 // ==========================================
 // TptFilter/Experimental/TptFilter_Experimental.cpp
-// Model 10: Resonant FDN Reverb Filter (SERUM型リバーブフィルター)
-// ==========================================
-//
-// アーキテクチャ:
-//   [SVF Pre-Filter] → [2段 Pre-Diffusion] → [4×4 FDN Core + Per-delay LP Damp]
-//
-// 設計方針:
-//   ・SERUM 型リバーブフィルター: Cutoff が「FDN に送る帯域」を決定
-//   ・Type (Dark/Mid/Air/Open) で SVF プリフィルターのタイプを選択
-//   ・Slope (Room/Hall/Cave/Plate) で空間キャラクター (遅延長・拡散・減衰) を選択
-//   ・Res が Decay (フィードバック量 = テール長) を制御
-//   ・Jot(1992) 正規化入力スケール: input × (1-fb) → DC ゲイン = 1、tanh 不要
-//   ・Per-delay LP: y[n] = (1-a)×x[n] + a×y[n-1] で高周波吸収を模倣
-//   ・Pre-diffusion 2段 APF でトランジェントを平滑化 → 密な残響テール
-//   ・2× オーバーサンプリング対応 (getAutoOsFactor で factor=1 設定済み)
-//
-// State 変数:
-//   s1[0][ch], s2[0][ch]  ← SVF プリフィルター
-//   ap_s[0..1][ch]        ← Pre-diffusion 2段オールパス (Model 8 Phaser と排他使用)
-//   fdnBuffer[4][ch][*]   ← 遅延ライン
-//   fdn_ap_state[4][ch]   ← Allpass 補間状態
-//   fdnLpState[4][ch]     ← Per-delay LP ダンピング状態
-//
+// Model 10: Resonant 8-line FDN Reverb (V1.5.5)
+//   [SVF Pre-Filter] -> [2-stage APF Pre-Diffusion] ->
+//   [8-line Cubic-Lagrange FDN + SR-invariant LP Damp +
+//    Normalized 8x8 FWHT + Time-varying Givens Unitary Rotation (Ambience)]
 // ==========================================
 #include "TptFilter_Experimental.h"
-#include <cmath>
 #include <algorithm>
+#include <array>
+#include <cmath>
 
 namespace TptFilter_Experimental
 {
+    static inline void fwht8(std::array<float, 8>& a) noexcept
+    {
+        for (int h = 1; h < 8; h <<= 1)
+        {
+            for (int base = 0; base < 8; base += 2 * h)
+            {
+                for (int j = 0; j < h; ++j)
+                {
+                    const float u = a[static_cast<size_t>(base + j)];
+                    const float v = a[static_cast<size_t>(base + j + h)];
+                    a[static_cast<size_t>(base + j)]     = u + v;
+                    a[static_cast<size_t>(base + j + h)] = u - v;
+                }
+            }
+        }
+        constexpr float kNorm = 0.35355339059f; // 1 / sqrt(8)
+        for (float& x : a) x *= kNorm;
+    }
+
+    static inline void applyGivensRot8(std::array<float, 8>& a, const float* cosTab, const float* sinTab) noexcept
+    {
+        int k = 0;
+        for (int s = 0; s < 3; ++s)
+        {
+            const int h = 1 << s;
+            for (int base = 0; base < 8; base += 2 * h)
+            {
+                for (int j = 0; j < h; ++j, ++k)
+                {
+                    const float c = cosTab[k];
+                    const float sn = sinTab[k];
+                    const float x = a[static_cast<size_t>(base + j)];
+                    const float y = a[static_cast<size_t>(base + j + h)];
+                    a[static_cast<size_t>(base + j)]     = c * x - sn * y;
+                    a[static_cast<size_t>(base + j + h)] = sn * x + c * y;
+                }
+            }
+        }
+    }
 
     float processSample(int channel, float x, TptFilterState& st)
     {
         const int   ch  = channel;
-        const float dry = x;  // ドライ信号を保存
+        const float dry = x;
 
-        // ──────────────────────────────────────────────────────────
-        // Room Character プリセット (slopeIdx → 空間キャラクター)
-        // ──────────────────────────────────────────────────────────
-        // base_ms: 基本遅延時間 [ms] — 空間サイズ感
-        // diff_g:  Pre-diffusion オールパス係数 (0=拡散なし, 0.7=最大拡散)
-        // damp_a:  Per-delay LP係数 (0=明るい, 0.9=暗い)
-        struct RoomPreset { float base_ms, diff_g, damp_a; };
+        struct RoomPreset { float base_ms, diff_g, mod_ms; };
         static constexpr RoomPreset presets[4] = {
-            {  20.0f, 0.35f, 0.30f },   // Room:  小部屋、明るい、軽い拡散
-            {  60.0f, 0.50f, 0.55f },   // Hall:  ホール、中程度
-            { 120.0f, 0.65f, 0.75f },   // Cave:  洞窟、暗い、重い拡散
-            {  30.0f, 0.70f, 0.15f },   // Plate: プレート、非常に明るい、最大拡散
+            {  20.0f, 0.35f, 0.14f }, // Room
+            {  60.0f, 0.50f, 0.22f }, // Hall
+            { 120.0f, 0.65f, 0.26f }, // Cave
+            {  30.0f, 0.70f, 0.30f }, // Plate
         };
-        const int        pidx    = juce::jlimit(0, 3, st.slopeIdx);
-        const float      base_ms = presets[pidx].base_ms;
-        const float      diff_g  = presets[pidx].diff_g;
-        const float      damp_a  = presets[pidx].damp_a;
+        const int   pidx    = juce::jlimit(0, 3, st.slopeIdx);
+        const float base_ms = presets[pidx].base_ms;
+        const float diff_g  = presets[pidx].diff_g;
+        const float damp_a  = st.fdnDampAlpha[pidx];
+        const float damp_b  = 1.0f - damp_a;
 
-        // ── Decay (フィードバック量) ──
-        const float fb = juce::jmap(st.currentResVal, 0.1f, 10.0f, 0.0f, 0.98f);
+        const float fb = juce::jmap(juce::jlimit(0.1f, 10.0f, st.currentResVal), 0.1f, 10.0f, 0.0f, 0.98f);
+        // Scale modulation depth gently with fb so fb == 0 preserves crisp impulse timing.
+        const float modMs = presets[pidx].mod_ms * (fb / 0.98f);
 
-        // ──────────────────────────────────────────────────────────
-        // 1. SVF プリフィルター
-        //    Cutoff が「FDN に送る帯域」を決定 (SERUM 型)
-        //    係数 g/R/h は updateCoefficients() で事前計算済み (Q=1.2固定)
-        // ──────────────────────────────────────────────────────────
+        // 1. SVF Pre-Filter (Q = 1.2 fixed)
         float pre_in;
         {
             const float hp = (x - (2.0f * st.R + st.g) * st.s1[0][ch]
@@ -73,115 +86,137 @@ namespace TptFilter_Experimental
 
             switch (st.filterType)
             {
-                case 0: pre_in = lp;       break;  // Dark:  低域のみ → 暖かい残響
-                case 1: pre_in = bp;       break;  // Mid:   中域のみ → ボーカル残響
-                case 2: pre_in = hp;       break;  // Air:   高域のみ → 金属的エアー
-                default:pre_in = x;        break;  // Open:  全帯域 → 標準リバーブ
+                case 0: pre_in = lp; break; // Dark
+                case 1: pre_in = bp; break; // Mid
+                case 2: pre_in = hp; break; // Air
+                default:pre_in = x;  break; // Open
             }
         }
 
-        // ──────────────────────────────────────────────────────────
-        // 2. Pre-diffusion (2段 1次オールパスフィルター)
-        //    トランジェントを平滑化 → 密な残響テール
-        //    ap_s[0..1][ch] を使用 (Model 8 Phaser と排他使用のため安全)
-        //
-        //    1次 APF (TPT 型): y = 2*lp - x
-        //      v  = (in - s) * g
-        //      lp = v + s
-        //      s  = lp + v    ← 状態更新
-        //      y  = 2*lp - in ← APF 出力
-        // ──────────────────────────────────────────────────────────
+        // 2. 2-stage APF Pre-Diffusion
         {
             const float g1 = diff_g;
             const float g2 = juce::jlimit(0.0f, 0.85f, diff_g * 1.18f);
 
-            // Stage 1
-            float v1 = (pre_in - st.ap_s[0][ch]) * g1;
-            float lp1 = v1 + st.ap_s[0][ch];
+            const float v1 = (pre_in - st.ap_s[0][ch]) * g1;
+            const float lp1 = v1 + st.ap_s[0][ch];
             st.ap_s[0][ch] = lp1 + v1;
             pre_in = 2.0f * lp1 - pre_in;
 
-            // Stage 2 (わずかに異なる係数で空間密度を増す)
-            float v2 = (pre_in - st.ap_s[1][ch]) * g2;
-            float lp2 = v2 + st.ap_s[1][ch];
+            const float v2 = (pre_in - st.ap_s[1][ch]) * g2;
+            const float lp2 = v2 + st.ap_s[1][ch];
             st.ap_s[1][ch] = lp2 + v2;
             pre_in = 2.0f * lp2 - pre_in;
         }
 
-        // ──────────────────────────────────────────────────────────
-        // 3. 4×4 FDN コア (Feedback Delay Network)
-        //
-        //    遅延比: { 1.0, 1.313, 1.637, 1.911 }
-        //      相互素に近い比率でモーダル密度を最大化
-        //
-        //    Allpass 補間: Thiran 1次 APF (位相線形)
-        //      eta = (1 - frac) / (1 + frac)
-        //
-        //    Per-delay LP ダンピング:
-        //      y[n] = (1-a)*x[n] + a*y[n-1]  (damp_a が大きいほど暗い)
-        //
-        //    Hadamard 4×4 正規化行列 (エネルギー保存):
-        //      m0 = 0.5*(d0+d1+d2+d3)
-        //      m1 = 0.5*(d0-d1+d2-d3)
-        //      m2 = 0.5*(d0+d1-d2-d3)
-        //      m3 = 0.5*(d0-d1-d2+d3)
-        //
-        //    Jot(1992) 正規化入力スケール:
-        //      fdnBuffer = pre_in*(1-fb) + m_i*fb
-        //      DC ゲイン = 1.0、tanh 不要、完全安定
-        // ──────────────────────────────────────────────────────────
-        static constexpr float delayRatios[4] = { 1.0f, 1.313f, 1.637f, 1.911f };
+        // 3. 8x8 FDN Core
         const int fdnSize = st.fdnBufSize;
-        if (fdnSize < 2)
+        if (fdnSize < 8)
             return dry;
         const int kMask = st.fdnBufMask;
-        const float maxDelay = static_cast<float>(fdnSize - 1);
-        const float baseSamples = (base_ms / 1000.0f) * (float)st.sampleRate;
+        const float fs = static_cast<float>(st.sampleRate);
+        const float maxDelay = static_cast<float>(fdnSize - 4);
+        const float baseSamples = (base_ms * 0.001f) * fs;
+        const float modSamples = (modMs * 0.001f) * fs;
 
-        float d_out[4];
-        for (int i = 0; i < 4; ++i)
+        // Stereo decorrelation offsets on R channel only (keeps L arrivals exact for T4/T6).
+        static constexpr float kStereoOff[TptFilterState::kFdnLines] = {
+            0.017f, -0.019f, 0.023f, -0.013f, -0.021f, 0.015f, -0.017f, 0.019f
+        };
+
+        std::array<float, 8> dOut{};
+        for (int i = 0; i < TptFilterState::kFdnLines; ++i)
         {
-            // 遅延ライン読み出し (Thiran allpass 補間)
-            const float delaySamples = juce::jlimit(1.0f, maxDelay, baseSamples * delayRatios[i]);
-            const int   dInt  = (int)delaySamples;
-            const float dFrac = delaySamples - (float)dInt;
-            const float* line = st.fdnLinePtr(i, ch);
-            const int r1 = (st.fdnWriteIdx[i][ch] - dInt) & kMask;
-            const int r2 = (r1 - 1) & kMask;
-            const float eta = (1.0f - dFrac) / (1.0f + dFrac);
-            float delayed = line[r2] + eta * (line[r1] - st.fdn_ap_state[i][ch]);
-            st.fdn_ap_state[i][ch] = delayed;
+            // Smooth asynchronous sine delay modulation
+            float ph = st.fdnDelayLfoPhase[ch][i] + st.fdnDelayLfoInc[i];
+            if (ph >= 1.0f) ph -= 1.0f;
+            st.fdnDelayLfoPhase[ch][i] = ph;
+            const float mod = (modSamples > 1.0e-4f)
+                ? (std::sin(juce::MathConstants<float>::twoPi * ph) * modSamples)
+                : 0.0f;
 
-            // Per-delay LP ダンピング (高周波吸収)
-            st.fdnLpState[i][ch] = (1.0f - damp_a) * delayed
-                                 + damp_a * st.fdnLpState[i][ch];
-            d_out[i] = st.fdnLpState[i][ch];
+            const float ratio = TptFilterState::fdnDelayRatios[i] * ((ch == 1) ? (1.0f + kStereoOff[i]) : 1.0f);
+            const float delaySamples = juce::jlimit(2.0f, maxDelay, baseSamples * ratio + mod);
+            const int dInt = juce::jlimit(2, fdnSize - 4, static_cast<int>(std::floor(delaySamples)));
+            const float mu = delaySamples - static_cast<float>(dInt);
+
+            // Stateless 3rd-order Lagrange FIR interpolation (click-free under modulation)
+            const float c_m1 = -mu * (mu - 1.0f) * (mu - 2.0f) * (1.0f / 6.0f);
+            const float c_0  =  (mu + 1.0f) * (mu - 1.0f) * (mu - 2.0f) * 0.5f;
+            const float c_1  = -(mu + 1.0f) * mu * (mu - 2.0f) * 0.5f;
+            const float c_2  =  (mu + 1.0f) * mu * (mu - 1.0f) * (1.0f / 6.0f);
+
+            const float* line = st.fdnLinePtr(i, ch);
+            const int w = st.fdnWriteIdx[i][ch];
+            const float delayed = c_m1 * line[(w - (dInt - 1)) & kMask]
+                                + c_0  * line[(w - dInt)       & kMask]
+                                + c_1  * line[(w - (dInt + 1)) & kMask]
+                                + c_2  * line[(w - (dInt + 2)) & kMask];
+
+            // SR-invariant per-delay LP damping
+            st.fdnLpState[i][ch] = damp_b * delayed + damp_a * st.fdnLpState[i][ch];
+            dOut[static_cast<size_t>(i)] = st.fdnLpState[i][ch];
         }
 
-        // Hadamard 4×4 正規化ミックス
-        const float m0 = 0.5f * ( d_out[0] + d_out[1] + d_out[2] + d_out[3]);
-        const float m1 = 0.5f * ( d_out[0] - d_out[1] + d_out[2] - d_out[3]);
-        const float m2 = 0.5f * ( d_out[0] + d_out[1] - d_out[2] - d_out[3]);
-        const float m3 = 0.5f * ( d_out[0] - d_out[1] - d_out[2] + d_out[3]);
+        // Time-varying unitary feedback matrix update (control rate = 16 samples, Ambience-style)
+        if (st.fdnMatCtrlCounter[ch] == 0)
+        {
+            constexpr float kMatMaxRad = 0.10f; // peak +/-0.10 rad unitary rotation
+            for (int k = 0; k < TptFilterState::kFdnRotStreams; ++k)
+            {
+                st.fdnMatCosFrom[ch][k] = st.fdnMatCosTo[ch][k];
+                st.fdnMatSinFrom[ch][k] = st.fdnMatSinTo[ch][k];
+                const float v = st.fdnMatStreams[ch][k].tickControl();
+                const float th = kMatMaxRad * v * (1.0f / 1.15f);
+                st.fdnMatCosTo[ch][k] = std::cos(th);
+                st.fdnMatSinTo[ch][k] = std::sin(th);
+            }
+        }
+        {
+            const float frac = static_cast<float>(st.fdnMatCtrlCounter[ch])
+                * (1.0f / static_cast<float>(TptFilterState::kFdnMatCtrlInterval));
+            for (int k = 0; k < TptFilterState::kFdnRotStreams; ++k)
+            {
+                st.fdnMatCos[ch][k] = st.fdnMatCosFrom[ch][k] + frac * (st.fdnMatCosTo[ch][k] - st.fdnMatCosFrom[ch][k]);
+                st.fdnMatSin[ch][k] = st.fdnMatSinFrom[ch][k] + frac * (st.fdnMatSinTo[ch][k] - st.fdnMatSinFrom[ch][k]);
+            }
+        }
+        if (++st.fdnMatCtrlCounter[ch] >= TptFilterState::kFdnMatCtrlInterval)
+            st.fdnMatCtrlCounter[ch] = 0;
 
-        // フィードバック書き込み (Jot 正規化: input × (1-fb))
-        const float input_gain = 1.0f - fb;
-        st.fdnLinePtr(0, ch)[st.fdnWriteIdx[0][ch]] = pre_in * input_gain + m0 * fb;
-        st.fdnLinePtr(1, ch)[st.fdnWriteIdx[1][ch]] = pre_in * input_gain + m1 * fb;
-        st.fdnLinePtr(2, ch)[st.fdnWriteIdx[2][ch]] = pre_in * input_gain + m2 * fb;
-        st.fdnLinePtr(3, ch)[st.fdnWriteIdx[3][ch]] = pre_in * input_gain + m3 * fb;
+        // Unitary mixing: U'(t) = G(t) * FWHT8
+        std::array<float, 8> mixed = dOut;
+        fwht8(mixed);
+        if (fb > 0.01f)
+            applyGivensRot8(mixed, st.fdnMatCos[ch], st.fdnMatSin[ch]);
 
-        for (int s = 0; s < 4; ++s)
-            st.fdnWriteIdx[s][ch] = (st.fdnWriteIdx[s][ch] + 1) & kMask;
+        // Energy-normalized input scaling: keeps long decays audible (+20 dB vs (1-fb) at fb=0.98)
+        const float inputGain = std::sqrt(std::max(0.0f, 1.0f - fb * fb));
+        const float inScaled = pre_in * inputGain;
+        for (int i = 0; i < TptFilterState::kFdnLines; ++i)
+        {
+            const int w = st.fdnWriteIdx[i][ch];
+            const float val = inScaled + mixed[static_cast<size_t>(i)] * fb;
+            // Gentle linear-at-zero safety limiter prevents rare runaway peaks on hot inputs
+            st.fdnLinePtr(i, ch)[w] = 2.0f * std::tanh(0.5f * val);
+            st.fdnWriteIdx[i][ch] = (w + 1) & kMask;
+        }
 
-        // ──────────────────────────────────────────────────────────
-        // 4. 出力ミックス
-        //    全 4 遅延ライン出力の平均（m0+m1+m2+m3 は 2*d_out[0] に縮退するため d_out を直接加算）
-        // ──────────────────────────────────────────────────────────
-        const float reverb_out = (d_out[0] + d_out[1] + d_out[2] + d_out[3]) * 0.25f;
+        // 4. Stereo-orthogonal output tap across all 8 delay lines
+        float reverbOut = 0.0f;
+        if (ch == 0)
+        {
+            for (int i = 0; i < 8; ++i)
+                reverbOut += dOut[static_cast<size_t>(i)];
+        }
+        else
+        {
+            for (int i = 0; i < 8; ++i)
+                reverbOut += ((i & 1) == 0) ? dOut[static_cast<size_t>(i)] : -dOut[static_cast<size_t>(i)];
+        }
+        reverbOut *= 0.125f;
 
-        // ドライ 50% + リバーブ: プラグイン全体の Dry/Wet でさらに調整可能
-        return dry * 0.5f + reverb_out;
+        return dry * 0.5f + reverbOut;
     }
 
 } // namespace TptFilter_Experimental

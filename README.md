@@ -1,6 +1,6 @@
 # Quad Morph Filter
 
-![Release](https://img.shields.io/badge/release-v1.5.4-blue)
+![Release](https://img.shields.io/badge/release-v1.5.5-blue)
 ![License](https://img.shields.io/badge/license-AGPLv3-green)
 ![JUCE](https://img.shields.io/badge/JUCE-9.0.4-blue)
 ![Platform](https://img.shields.io/badge/platform-Windows%2064bit-lightgrey)

@@ -268,33 +268,38 @@ namespace TptFilter_SVF
                 out = blocked;
             }
         }
-        // ----- Model 9: Wavefolder (1st-order ADAA + cascade) -----
-        // アーキテクチャ: (SVF 1段 → ADAA sin) × N  ← Slope で N=1/2/4/8 を選択
-        // ADAA 式: output = (F1(x_n) - F1(x_z1)) / (x_n - x_z1)
-        //   F1(x) = -cos(x)  (sin の不定積分)
-        // 特異点回避: |dx| < 1e-5 のとき Taylor 展開でフォールバック
-        //   Taylor: sin(x_z1) + 0.5 * cos(x_z1) * dx
-        // 全演算を double 精度で実行 → float では差分商の情報落ちが可聴ノイズになる
-        //
-        // 【カスケードゲイン正規化】
-        //   fold_gain を各段にそのまま掛けると、段をまたぐ x 空間が指数的に拡大し
-        //   1サンプル間で sin() が多周期にわたってしまう → ADAA 平均値が擬似乱数 = ノイズ。
-        //   解決策: 全体 fold_gain を N 段で等分割 → per_stage_gain = fold_gain^(1/N)
-        //   これで各段の x_n 変動幅が一定に保たれ、ADAA が正しく機能する。
+        // ----- Model 9: Wavefolder (V1.5.5: 2nd-order ADAA + multi-stage fold fix) -----
+        // f(x) = sin(x + b) - sin(b), F1(x) = -cos(x + b) - sin(b)*x, F2(x) = -sin(x + b) - 0.5*sin(b)*x^2
+        // Uses HVSE-style 2nd-derivative Taylor fallback + Parker triangle-turnaround limit (x0 ~ x2).
+        // Stage 0 drives 1.0..7.5; stages >= 1 drive 1.0..2.35 (> pi/2) so 2x/4x/8x genuinely fold.
         else if (m == 9)
         {
-            constexpr double ADAA_THRESHOLD = 1e-5;
-            const double fold_gain = static_cast<double>(
-                juce::jmap(st.currentResVal, 0.1f, 10.0f, 1.0f, 10.0f));
+            constexpr double kEps = 1.0e-4;
+            const double resNorm = juce::jlimit(0.0, 1.0,
+                static_cast<double>(juce::jmap(st.currentResVal, 0.1f, 10.0f, 0.0f, 1.0f)));
+            const double gainStage0 = 1.0 + 6.5 * resNorm;  // 1.0 .. 7.5
+            const double gainNext   = 1.0 + 1.35 * resNorm; // 1.0 .. 2.35 (> pi/2 at high drive)
 
-            // N 段カスケード用の per-stage ゲイン（fold_gain の N 乗根）
-            // N=1 のときは fold_gain そのまま（pow(..., 1.0) = 無変化）
-            const double per_stage_gain = std::pow(fold_gain,
-                1.0 / static_cast<double>(st.currentStages));
+            static constexpr double kBiasTab[4] = { 0.06, 0.00, 0.12, 0.04 };
+            const double bias = kBiasTab[juce::jlimit(0, 3, st.filterType)];
+            const double sinB = std::sin(bias);
+
+            auto evalF  = [bias, sinB](double u) noexcept { return std::sin(u + bias) - sinB; };
+            auto evalF1 = [bias, sinB](double u) noexcept { return -std::cos(u + bias) - sinB * u; };
+            auto evalF2 = [bias, sinB](double u) noexcept { return -std::sin(u + bias) - 0.5 * sinB * u * u; };
+            auto evalG  = [&](double a, double b) noexcept -> double
+            {
+                const double dx = a - b;
+                if (std::abs(dx) < kEps)
+                {
+                    const double xm = 0.5 * (a + b);
+                    return evalF1(xm) + (dx * dx * (1.0 / 24.0)) * std::cos(xm + bias);
+                }
+                return (evalF2(a) - evalF2(b)) / dx;
+            };
 
             for (int stage = 0; stage < st.currentStages; ++stage)
             {
-                // ── SVF（プリフォールド音色整形） ──
                 const float hp = (out - (2.0f * st.R + st.g) * st.s1[stage][ch]
                                - st.s2[stage][ch]) * st.h;
                 const float bp = st.g * hp + st.s1[stage][ch];
@@ -308,25 +313,32 @@ namespace TptFilter_SVF
                 else if (st.filterType == 2) svf_out = hp;
                 else                         svf_out = lp + hp;
 
-                // ── 1次 ADAA sin() wavefold ──
-                // per_stage_gain を使用: 各段の x 空間を一定幅に制限してノイズを防ぐ
-                const double x_n  = static_cast<double>(svf_out) * per_stage_gain;
-                const double x_z1 = st.wf_x_z1[stage][ch];
-                const double F_n  = -std::cos(x_n);          // F1(x_n) = -cos(x_n)
-                const double F_z1 = st.wf_F_z1[stage][ch];   // F1(x_z1)
-                const double dx   = x_n - x_z1;
+                const double stageGain = (stage == 0) ? gainStage0 : gainNext;
+                const double x0 = static_cast<double>(svf_out) * stageGain;
+                const double x1 = st.wf_x_z1[stage][ch];
+                const double x2 = st.wf_x_z2[stage][ch];
+                const double g0 = evalG(x0, x1);
+                const double g1 = st.wf_g_z1[stage][ch];
 
+                const double d02 = x0 - x2;
                 double folded;
-                if (std::abs(dx) < ADAA_THRESHOLD)
-                    // Taylor 展開フォールバック（特異点・情報落ち回避）
-                    folded = std::sin(x_z1) + 0.5 * std::cos(x_z1) * dx;
+                if (std::abs(d02) < kEps)
+                {
+                    const double xb = 0.5 * (x0 + x2);
+                    const double d  = xb - x1;
+                    if (std::abs(d) < kEps)
+                        folded = evalF(0.5 * (xb + x1));
+                    else
+                        folded = (2.0 / d) * (evalF1(xb) - evalG(xb, x1));
+                }
                 else
-                    // ADAA 差分商
-                    folded = (F_n - F_z1) / dx;
+                {
+                    folded = 2.0 * (g0 - g1) / d02;
+                }
 
-                // 状態更新（次サンプルのために保存）
-                st.wf_x_z1[stage][ch] = x_n;
-                st.wf_F_z1[stage][ch] = F_n;
+                st.wf_x_z2[stage][ch] = x1;
+                st.wf_x_z1[stage][ch] = x0;
+                st.wf_g_z1[stage][ch] = g0;
 
                 out = static_cast<float>(folded);
             }

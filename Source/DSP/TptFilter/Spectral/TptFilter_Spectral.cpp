@@ -42,14 +42,17 @@ namespace TptFilter_Spectral
                 }
             }
         }
-        // ----- Model 11: Phase Shift (旧 Kilo All-Pass) -----
+        // ----- Model 11: Phase Shift / Disperser (V1.5.5: high-Q focus at low Spread) -----
+        // Low Spread concentrates all stages tightly near fc at higher Q for punchy laser zaps;
+        // high Spread fans stages across +/-1.6 oct at gentler Q across the selected pattern.
         else if (st.filterModel == 11)
         {
-            const float maxSafeFreq = (float)st.sampleRate * 0.45f;
-            const float spread      = juce::jmap(res, 0.1f, 10.0f, 0.0f, 2.5f);
-            const float q           = 0.5f + (spread * 2.0f);
+            const float maxSafeFreq = static_cast<float>(st.sampleRate) * 0.45f;
+            const float spreadNorm = juce::jlimit(0.0f, 1.0f,
+                juce::jmap(res, 0.1f, 10.0f, 0.0f, 1.0f));
+            const float spreadOct = spreadNorm * 1.6f;
+            const float q = juce::jmap(spreadNorm, 0.0f, 1.0f, 3.2f, 0.95f);
 
-            // Type 3 (Rand) 用: 黄金比シーケンス（決定論的疑似乱数、ランタイム乱数なし）
             static constexpr float randOffsets[16] = {
                  0.000f,  0.618f, -0.382f,  0.854f,
                 -0.146f,  0.472f, -0.764f,  0.236f,
@@ -57,51 +60,54 @@ namespace TptFilter_Spectral
                  0.708f, -0.292f,  0.562f, -0.438f
             };
 
-            for (int k = 0; k < st.currentStages; ++k)
+            const int stages = juce::jlimit(1, 16, st.currentStages);
+            for (int k = 0; k < stages; ++k)
             {
-                float st_fc;
-
+                float st_fc = fc;
                 switch (st.filterType)
                 {
-                    case 0: // 線形分散 (Lin): fc 周辺を等 Hz 間隔で配置
+                    case 0: // Lin
                     {
-                        const float offset_lin = (st.currentStages > 1)
-                            ? ((float)k / (st.currentStages - 1)) * 2.0f - 1.0f
+                        const float offset_lin = (stages > 1)
+                            ? (static_cast<float>(k) / static_cast<float>(stages - 1)) * 2.0f - 1.0f
                             : 0.0f;
-                        st_fc = fc + offset_lin * fc * spread * 0.5f;
+                        st_fc = fc + offset_lin * fc * spreadNorm * 0.65f;
                         break;
                     }
-                    case 1: // 対数分散 (Log): オクターブ単位 (旧実装を維持)
+                    case 1: // Log
                     {
-                        const float offset = (st.currentStages > 1)
-                            ? ((float)k / (st.currentStages - 1)) * 2.0f - 1.0f
+                        const float offset = (stages > 1)
+                            ? (static_cast<float>(k) / static_cast<float>(stages - 1)) * 2.0f - 1.0f
                             : 0.0f;
-                        st_fc = fc * std::pow(2.0f, offset * spread);
+                        st_fc = fc * std::pow(2.0f, offset * spreadOct);
                         break;
                     }
-                    case 2: // 鏡像分散 (Mirror): 偶数段=+、奇数段=- に交互展開
+                    case 2: // Mirror
                     {
-                        const float sign  = (k % 2 == 0) ? 1.0f : -1.0f;
-                        const float magK  = (st.currentStages > 1)
-                            ? (float)((k / 2) + 1) / (float)((st.currentStages + 1) / 2)
+                        const float sign = ((k & 1) == 0) ? 1.0f : -1.0f;
+                        const float magK = (stages > 1)
+                            ? static_cast<float>((k / 2) + 1) / static_cast<float>((stages + 1) / 2)
                             : 0.0f;
-                        st_fc = fc * std::pow(2.0f, sign * magK * spread);
+                        st_fc = fc * std::pow(2.0f, sign * magK * spreadOct);
                         break;
                     }
-                    default: // case 3: 固定疑似乱数 (Rand): 黄金比シーケンス
-                    {
-                        st_fc = fc * std::pow(2.0f, randOffsets[k % 16] * spread);
+                    default: // Rand
+                        st_fc = fc * std::pow(2.0f, randOffsets[k % 16] * spreadOct);
                         break;
-                    }
                 }
 
                 st_fc = std::clamp(st_fc, 20.0f, maxSafeFreq);
-                const float wd = juce::MathConstants<float>::pi * st_fc / (float)st.sampleRate;
-                st.kilo_g[k] = std::tan(wd);
+                const float wd = juce::MathConstants<float>::pi * st_fc / static_cast<float>(st.sampleRate);
+                const float tgtG = std::tan(wd);
+                st.kilo_target_g[k] = tgtG;
                 st.kilo_R[k] = 1.0f / (2.0f * q);
-                st.kilo_h[k] = 1.0f / (1.0f + 2.0f * st.kilo_R[k] * st.kilo_g[k]
-                    + st.kilo_g[k] * st.kilo_g[k]);
+                if (!st.kiloHasPrevG)
+                {
+                    st.kilo_g[k] = tgtG;
+                    st.kilo_h[k] = 1.0f / (1.0f + 2.0f * st.kilo_R[k] * tgtG + tgtG * tgtG);
+                }
             }
+            st.kiloHasPrevG = true;
         }
         // ----- Model 25: Z-Plane 2D Morph -----
         else if (st.filterModel == 25)
@@ -212,18 +218,24 @@ namespace TptFilter_Spectral
             st.ap_out_prev[ch] = sig;
             out = (out + sig) * 0.5f;
         }
-        // ----- Model 11: Kilo All-Pass -----
-        else if (m == 11)
+        // ----- Model 11: Phase Shift / Disperser (per-sample g smoothing) -----
+        else if (st.filterModel == 11)
         {
-            for (int stage = 0; stage < st.currentStages; ++stage)
+            const int stages = juce::jlimit(1, 16, st.currentStages);
+            const float smooth = st.kiloSmoothCoef;
+            for (int stage = 0; stage < stages; ++stage)
             {
                 float cur_g = st.kilo_g[stage];
-                float cur_R = st.kilo_R[stage];
-                float cur_h = st.kilo_h[stage];
-                float hp = (out - (2.0f * cur_R + cur_g) * st.kilo_s1[stage][ch]
+                cur_g += smooth * (st.kilo_target_g[stage] - cur_g);
+                st.kilo_g[stage] = cur_g;
+                const float cur_R = st.kilo_R[stage];
+                const float cur_h = 1.0f / (1.0f + 2.0f * cur_R * cur_g + cur_g * cur_g);
+                st.kilo_h[stage] = cur_h;
+
+                const float hp = (out - (2.0f * cur_R + cur_g) * st.kilo_s1[stage][ch]
                     - st.kilo_s2[stage][ch]) * cur_h;
-                float bp = cur_g * hp + st.kilo_s1[stage][ch];
-                float lp = cur_g * bp + st.kilo_s2[stage][ch];
+                const float bp = cur_g * hp + st.kilo_s1[stage][ch];
+                const float lp = cur_g * bp + st.kilo_s2[stage][ch];
                 st.kilo_s1[stage][ch] = cur_g * hp + bp;
                 st.kilo_s2[stage][ch] = cur_g * bp + lp;
                 out = lp - 2.0f * cur_R * bp + hp;
