@@ -495,12 +495,15 @@ void TptFilter::updateCoefficients()
         state.g = std::tan(wd);
         state.ladderG = state.g / (1.0f + state.g);
 
-        if (m == 0 || m == 3)
+        if (m == 0 || m == 3 || m == 14)
         {
-            // Model 0 (Clean SVF) / Model 3 (SEM): 低 Res 時の過減衰を防ぎ、Type 0 (LP) では
-            // Vicanek-TPT マッチド LP 補正でナイキスト付近のクランピングを解消する。
-            const float floorQ = (state.currentStages > 1) ? 0.5f : 0.35f;
-            const float adjRes = std::max(floorQ, currentRes * state.scalerSVF);
+            // Model 0 / 3 / 14 (CS-80 IG00156): Vicanek-TPT matched LP correction.
+            // CS-80 caps Q around 8.5 for its signature vocal bark without self-osc runaway.
+            float adjRes;
+            if (m == 14)
+                adjRes = juce::jmap(juce::jlimit(0.1f, 10.0f, currentRes), 0.1f, 10.0f, 0.5f, 8.5f);
+            else
+                adjRes = std::max((state.currentStages > 1) ? 0.5f : 0.35f, currentRes * state.scalerSVF);
             const float baseR = 1.0f / (2.0f * adjRes);
             if (state.filterType == 0)
             {
@@ -519,7 +522,7 @@ void TptFilter::updateCoefficients()
             state.h = 1.0f / (1.0f + 2.0f * state.R * state.g + state.g * state.g);
         }
         else if (m == 4 || m == 6 || m == 7 || m == 9 ||
-                 m == 14 || m == 16 || m == 21 || m == 23 || m == 26 || m == 27)
+                 m == 16 || m == 21 || m == 23 || m == 26 || m == 27)
         {
             float adjRes = currentRes * ((m != 7 && m != 14 && m != 21) ? state.scalerSVF : 1.0f);
             state.R = 1.0f / (2.0f * adjRes);
@@ -545,8 +548,8 @@ void TptFilter::updateCoefficients()
         }
         else if (m == 1 || m == 12 || m == 13 || m == 15)
         {
-            // 【修正】r_scale: Moog=4.5 に引き上げ（発振閾値確保）
-            float r_scale = (m == 13) ? 5.0f : 4.5f;
+            // r_scale: SSM2040=4.8 (hot greasy self-osc), Moog/CEM/Jupiter=4.5
+            float r_scale = (m == 13) ? 4.8f : 4.5f;
             state.ladderRes = juce::jmap(currentRes, 0.1f, 10.0f, 0.0f, r_scale)
                 * state.scalerMoog;
         }
@@ -565,7 +568,7 @@ float TptFilter::processSample(int ch, float x)
     float comp = 1.0f;
     if (m == 4 || m == 5 || m == 6 || m == 16 || m == 26)
         comp = 1.0f + state.currentResVal * 0.1f;
-    else if (m == 12 || m == 13 || m == 15)
+    else if (m == 15)
         comp = 1.0f + 0.5f * state.ladderRes;
     else if (m == 7)
         comp = 1.0f + state.currentResVal * 0.15f;
@@ -653,7 +656,7 @@ float TptFilter::processSample(int ch, float x)
             k_norm = juce::jmap(state.currentResVal, 0.1f, 10.0f, 0.0f, 1.0f);
         }
         else {
-            float r_scale = (m == 13) ? 5.0f : 4.5f;
+            float r_scale = (m == 13) ? 4.8f : 4.5f;
             k_norm = (r_scale > 0.0f) ? (state.ladderRes / r_scale) : 0.0f;
         }
         k_norm = juce::jlimit(0.0f, 1.0f, k_norm);

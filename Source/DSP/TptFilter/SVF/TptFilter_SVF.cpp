@@ -94,31 +94,50 @@ namespace TptFilter_SVF
                 else                         out = lp + hp;
             }
         }
-        // ----- Model 14: CS-80 (Yamaha) - 入力飽和付き SVF -----
-        // 実機解析:
-        //   Yamaha CS-80 VCF は 2極 SVF (LP / HP のみ)。
-        //   トランジスタ入力段・OTA の軽い飽和が独特の "温かみ" と倍音を生む。
-        //   Res が上がると飽和深度も増え、Clean SVF との差異が際立つ。
-        //
-        // 数学モデル:
-        //   sat = tanh(in × Drive)   Drive = 1.0 + Res × 0.2
-        //   SVF は線形 (Clean SVF と同一トポロジー)
-        //   Slope = maxSlope=0 (ModelCapabilities) → 2極固定 → currentStages は常に 1
+        // ----- Model 14: CS-80 IG00156 (V1.5.6: damping-controlled ZDF-NR SVF) -----
+        // Mild input transconductance sat + asymmetric BP feedback clipping solved via 1D NR.
+        // Q is capped around 8.5 (in TptFilter.cpp) so high Res "barks" smoothly without runaway.
         else if (m == 14)
         {
-            const float cs80Drive = 1.0f + st.currentResVal * 0.2f;
+            const float inv1g2 = 1.0f / (1.0f + st.g * st.g);
+            const float A = 2.0f * st.R * st.g * inv1g2;
+            constexpr float kInDrive = 1.15f;
+            constexpr float kInvInDrive = 1.0f / kInDrive;
+            constexpr float kBias = 0.05f;
+            constexpr float kTanhBias = 0.04995837f; // std::tanh(0.05f)
+
             for (int stage = 0; stage < st.currentStages; ++stage)
             {
-                const float sat = std::tanh(out * cs80Drive);
-                float hp = (sat - (2.0f * st.R + st.g) * st.s1[stage][ch]
-                    - st.s2[stage][ch]) * st.h;
-                float bp = st.g * hp + st.s1[stage][ch];
-                float lp = st.g * bp + st.s2[stage][ch];
-                st.s1[stage][ch] = st.g * hp + bp;
-                st.s2[stage][ch] = st.g * bp + lp;
-                if (st.filterType == 0)      out = lp;
+                const float inSat = std::tanh(out * kInDrive) * kInvInDrive;
+                float& s1 = st.s1[stage][ch];
+                float& s2 = st.s2[stage][ch];
+                const float B = (st.g * inSat + s1 - st.g * s2) * inv1g2;
+
+                float bp = B / (1.0f + A);
+                float bpSat = 0.0f;
+                for (int nr = 0; nr < 6; ++nr)
+                {
+                    const float t = std::tanh(bp + kBias);
+                    bpSat = t - kTanhBias;
+                    const float sech2 = 1.0f - t * t;
+                    const float fVal = bp + A * bpSat - B;
+                    const float fPrime = 1.0f + A * sech2;
+                    const float dbp = fVal / fPrime;
+                    bp -= dbp;
+                    if (std::abs(dbp) < 1.0e-6f)
+                    {
+                        bpSat = std::tanh(bp + kBias) - kTanhBias;
+                        break;
+                    }
+                }
+
+                const float hp = (inSat - 2.0f * st.R * bpSat - st.g * s1 - s2) * inv1g2;
+                const float lp = st.g * bp + s2;
+                s1 = st.g * hp + bp;
+                s2 = st.g * bp + lp;
+                if (st.filterType == 0)      out = lp - st.svfNyqMatch * hp;
                 else if (st.filterType == 2) out = hp;
-                else                         out = lp + hp;  // Notch も HP 扱い（LP/HP のみ有効）
+                else                         out = lp + hp;
             }
         }
         // ----- Model 6: Comb Filter (V1.5.4: cubic Lagrange FIR + per-type damping) -----

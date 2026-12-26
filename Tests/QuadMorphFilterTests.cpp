@@ -1701,6 +1701,107 @@ int main(int argc, char* argv[])
     }
 
     // ------------------------------------------------------------------------
+    // M12 / M13: CEM3320 (symmetric) & SSM2040 (alternating asymmetric) ZDF-NR
+    // ------------------------------------------------------------------------
+    {
+        auto runOtaLadder = [](int model, int type, int slope, float res, bool silence, double sr = 48000.0)
+        {
+            auto fp = std::make_unique<TptFilter>();
+            TptFilter& f = *fp;
+            f.prepare(sr, 128, 2);
+            f.setOsMode(1); // Auto 2x OS
+            f.setModel(model);
+            f.setType(type);
+            f.setSlope(slope);
+            f.setCutoff(1000.0f);
+            f.setResonance(res);
+            juce::AudioBuffer<float> warm(2, 128 * 40);
+            warm.clear();
+            processInBlocks(f, warm, 128);
+            f.reset();
+            juce::AudioBuffer<float> buf(2, 4096);
+            for (int i = 0; i < 4096; ++i)
+            {
+                const float s = silence ? 0.0f : static_cast<float>(0.45 * std::sin(2.0 * kPi * 220.0 * i / sr));
+                buf.setSample(0, i, s);
+                buf.setSample(1, i, s);
+            }
+            processInBlocks(f, buf, 128);
+            return buf;
+        };
+
+        auto m12Dr = runOtaLadder(12, 0, 1, 6.0f, false);
+        auto m13Dr = runOtaLadder(13, 0, 1, 6.0f, false);
+        auto m12OscA = runOtaLadder(12, 0, 1, 10.0f, true);
+        auto m12OscB = runOtaLadder(12, 0, 1, 10.0f, true);
+        auto m13OscA = runOtaLadder(13, 0, 1, 10.0f, true);
+        auto m13OscB = runOtaLadder(13, 0, 1, 10.0f, true);
+
+        auto detErr = [](const juce::AudioBuffer<float>& a, const juce::AudioBuffer<float>& b)
+        {
+            double mx = 0.0;
+            for (int i = 0; i < a.getNumSamples(); ++i)
+                mx = std::max(mx, static_cast<double>(std::abs(a.getSample(0, i) - b.getSample(0, i))));
+            return mx;
+        };
+        const double h2_12 = dftAmp(m12Dr.getReadPointer(0), 1024, 2560, 440.0, 48000.0)
+            / std::max(1e-9, dftAmp(m12Dr.getReadPointer(0), 1024, 2560, 220.0, 48000.0));
+        const double h2_13 = dftAmp(m13Dr.getReadPointer(0), 1024, 2560, 440.0, 48000.0)
+            / std::max(1e-9, dftAmp(m13Dr.getReadPointer(0), 1024, 2560, 220.0, 48000.0));
+
+        const bool fin12 = bufferAllFinite(m12Dr) && bufferAllFinite(m12OscA) && bufferAllFinite(runOtaLadder(12, 2, 0, 9.0f, false, 192000.0));
+        const bool fin13 = bufferAllFinite(m13Dr) && bufferAllFinite(m13OscA) && bufferAllFinite(runOtaLadder(13, 0, 1, 10.0f, false, 192000.0));
+        const double d12 = detErr(m12OscA, m12OscB);
+        const double d13 = detErr(m13OscA, m13OscB);
+
+        failures += reportResult("M12_CEM3320_V2", fin12 && d12 == 0.0,
+                                 "h2Ratio=" + std::to_string(h2_12) + " detDiff=" + std::to_string(d12));
+        failures += reportResult("M13_SSM2040_V2", fin13 && d13 == 0.0 && h2_13 > h2_12,
+                                 "h2Ratio=" + std::to_string(h2_13) + " detDiff=" + std::to_string(d13));
+    }
+
+    // ------------------------------------------------------------------------
+    // M14: CS-80 IG00156 V2 (damping-controlled ZDF-NR SVF, Vicanek LP)
+    // ------------------------------------------------------------------------
+    {
+        auto runM14 = [](int type, float fc, float res, double freq, double amp, double sr = 48000.0)
+        {
+            auto fp = std::make_unique<TptFilter>();
+            TptFilter& f = *fp;
+            f.prepare(sr, 128, 2);
+            f.setOsMode(1); // Auto 2x OS
+            f.setModel(14);
+            f.setType(type);
+            f.setSlope(0);
+            f.setCutoff(fc);
+            f.setResonance(res);
+            juce::AudioBuffer<float> warm(2, 128 * 40);
+            warm.clear();
+            processInBlocks(f, warm, 128);
+            juce::AudioBuffer<float> buf(2, 4096);
+            for (int i = 0; i < 4096; ++i)
+            {
+                const float s = static_cast<float>(amp * std::sin(2.0 * kPi * freq * i / sr));
+                buf.setSample(0, i, s);
+                buf.setSample(1, i, s);
+            }
+            processInBlocks(f, buf, 128);
+            return buf;
+        };
+
+        auto silMax = runM14(0, 1000.0f, 10.0f, 1000.0, 0.0); // must NOT self-oscillate wildly
+        auto lp18   = runM14(0, 12000.0f, 0.707f, 18000.0, 0.05);
+        auto hpLo   = runM14(2, 1500.0f, 4.0f, 300.0, 0.25);
+        const bool allFin = bufferAllFinite(silMax) && bufferAllFinite(lp18) && bufferAllFinite(hpLo);
+        const double silPk = calcPeak(silMax);
+        const bool pass = allFin && silPk < 1.0e-4;
+        std::ostringstream oss;
+        oss << std::scientific << std::setprecision(3)
+            << "silenceOscPk@Res10=" << silPk << " finite=" << (allFin ? 1 : 0);
+        failures += reportResult("M14_CS80_IG00156_V2", pass, oss.str());
+    }
+
+    // ------------------------------------------------------------------------
     // V1: Full 28-model Visualizer audit + 0 dB C1 continuity
     // ------------------------------------------------------------------------
     {

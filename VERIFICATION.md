@@ -4,6 +4,31 @@ MITOSIS の開発・検証方式に準拠し、実測ログ（`verification/`）
 
 ---
 
+## V1.5.6（2026-12-26、Windows x64 / MSVC 19.51 / Ninja / JUCE 9.0.4）
+
+### 変更対象
+- **Model 12（CEM3320・案 12-B）**: ゼロバイアス対称 `tanh` の 4 段 OTA ZDF-NR（`processOtaLadderStage`）、控えめな `bassComp = 0.20`（タイトな OB-Xa / Prophet-5 Rev 3 キャラ）、専用 2 極（`0.45*k`）、飽和後 `uSat` 基準の `HP`/`Notch`、決定論的熱雑音シード（DC オフセット `1e-6` 撤廃）、`comp` ブースト撤廃。
+- **Model 13（SSM2040・案 13-B）**: 死にコード `ssm2040Sat`（状態変数と非線形出力が乖離していた旧明示実装）を撤廃し、**交互反転バイアス `{+0.055, -0.055, +0.055, -0.055}` の 4 段非対称 ZDF-NR**、`bassComp = 0.30`、`r_scale = 4.8`（Prophet-5 Rev 1/2 の太くグリージーな発振）、決定論的熱雑音シード、`comp` ブースト撤廃。
+- **Model 14（CS-80 IG00156・案 14-B）**: 旧入力ファズ化（`1 + res*0.2`）を撤廃し、マイルドな入力飽和（`1.15x`）＋ **内部 BP レール風非対称ソフト飽和の瞬時 ZDF-NR**＋ `Q: 0.5..8.5` のダンピング制御（暴走せず太く吠える）＋ Type 0 (LP) の Vicanek-TPT マッチド LP 補正へ刷新。
+- **UI / Visualizer 同期**: `FilterPanel.cpp`（Model 12/13/14 説明更新）、`FilterVisualizer.cpp`（Model 12/13 の 2 極/4 極 `bassComp`・`r_scale`、Model 14 の最大 Q `8.5` 同期）。
+
+### 静的スキャン（`Tools/static_scan.py`）
+- `String::formatted.*%s` : **0**
+- `UI non-ASCII literals` : **0**
+
+### ビルド・スモーク検証・デプロイ結果
+- `build.ps1 -SetVersion 1.5.6 -SkipCopy -BuildTests`：**`BUILD_EXIT=0`**（新規 `/W4` 警告 **0**。既存警告のみ）。
+- Standalone 4 秒スモーク起動：**`SMOKE_EXITED_EARLY=False RESPONDING=True`**
+- `dist\latest\Quad-Morph Filter.exe`：`7,885,824 B` / `FileVersion=1.5.6`
+- `dist\latest\Quad-Morph Filter.vst3`：`7,435,776 B` / `FileVersion=1.5.6`
+- `C:\Program Files\Common Files\VST3\Quad-Morph Filter.vst3`：`7,435,776 B` / `FileVersion=1.5.6`（`ROBOCOPY_EXIT=1`）
+
+### 単体テスト（`QuadMorphFilterTests.exe`）— 保留（OS 側ブロック）
+- `M12_CEM3320_V2`、`M13_SSM2040_V2`、`M14_CS80_IG00156_V2` を追加しリンク完了（`7,397,376 B`、全 29 テスト）。
+- V1.5.3〜V1.5.5 と同様に Windows 側で `Access is denied` となるため自動実行はスキップ。
+
+---
+
 ## V1.5.5（2026-12-26、Windows x64 / MSVC 19.51 / Ninja / JUCE 9.0.4）
 
 ### 変更対象

@@ -33,16 +33,6 @@ namespace TptFilter_Ladder
         return std::tanh(x + bias) - tanhBias;
     }
 
-    // SSM2040 asymmetric stage buffer clip
-    static inline float ssm2040Sat(float x, int stageIdx) noexcept
-    {
-        constexpr float kHard = 3.0f;
-        if ((stageIdx & 1) == 0)
-            return (x >= 0.0f) ? std::tanh(x) : (x / (1.0f - x * kHard));
-        else
-            return (x <= 0.0f) ? -std::tanh(-x) : (x / (1.0f + x * kHard));
-    }
-
     static inline float tpt1HPF(float x, float& s, float g) noexcept
     {
         const float v = (x - s) * g / (1.0f + g);
@@ -281,6 +271,103 @@ namespace TptFilter_Ladder
         }
     }
 
+    // =========================================================================
+    // Model 12 (CEM3320) & Model 13 (SSM2040): True 4-stage nonlinear ZDF-NR
+    //   Model 12: zero-bias symmetric OTA tanh, bassComp=0.20 (tight OB-Xa / P5 Rev3)
+    //   Model 13: alternating +/-0.055 bias, bassComp=0.30 (greasy P5 Rev1/2)
+    // =========================================================================
+    static float processOtaLadderStage(int stage, int ch, float x, TptFilterState& st,
+                                       const float (&kBias)[4], const float (&kTanhBias)[4],
+                                       float kBassComp) noexcept
+    {
+        float& s1 = st.zdfState[stage][ch][0];
+        float& s2 = st.zdfState[stage][ch][1];
+        float& s3 = st.zdfState[stage][ch][2];
+        float& s4 = st.zdfState[stage][ch][3];
+
+        const float g = st.g;
+        const float G = st.ladderG;
+        const float inv = 1.0f / (1.0f + g);
+
+        const float S1 = s1 * inv;
+        const float S2 = s2 * inv;
+        const float S3 = s3 * inv;
+        const float S4 = s4 * inv;
+
+        const bool twoPole = (st.slopeIdx == 0);
+        const float k = twoPole ? (st.ladderRes * 0.45f) : st.ladderRes;
+
+        const float noise = (k > 3.5f) ? (nextThermalNoise(st.noiseRng[ch]) * 2.0e-6f) : 0.0f;
+        const float xComp = x * (1.0f + k * kBassComp) + noise;
+
+        const float sigma = twoPole
+            ? (G * S1 + S2)
+            : (G * G * G * S1 + G * G * S2 + G * S3 + S4);
+        const float Gprod = twoPole ? (G * G) : (G * G * G * G);
+        float u = (xComp - k * sigma) / (1.0f + k * Gprod);
+
+        for (int nr = 0; nr < 6; ++nr)
+        {
+            float d0 = 1.0f, d1 = 1.0f, d2 = 1.0f, d3 = 1.0f;
+            const float t0 = asymTanh(u, kBias[0], kTanhBias[0], d0);
+            const float t1 = asymTanh(G * t0 + S1, kBias[1], kTanhBias[1], d1);
+            const float t2 = asymTanh(G * t1 + S2, kBias[2], kTanhBias[2], d2);
+
+            float fVal, dChain;
+            if (twoPole)
+            {
+                fVal = u + k * t2 - xComp;
+                dChain = G * G * d0 * d1 * d2;
+            }
+            else
+            {
+                const float t3 = asymTanh(G * t2 + S3, kBias[3], kTanhBias[3], d3);
+                const float lp4 = G * t3 + S4;
+                const float y4 = std::tanh(lp4);
+                const float d4 = 1.0f - y4 * y4;
+                fVal = u + k * y4 - xComp;
+                dChain = G * G * G * G * d0 * d1 * d2 * d3 * d4;
+            }
+
+            const float fPrime = 1.0f + k * dChain;
+            const float du = std::clamp(fVal / std::max(1.0e-6f, fPrime), -1.0f, 1.0f);
+            u -= du;
+            if (std::abs(du) < 1.0e-6f) break;
+        }
+
+        const float uSat = asymTanhEval(u, kBias[0], kTanhBias[0]);
+        const float v1 = (uSat - s1) * G;
+        const float y1 = asymTanhEval(v1 + s1, kBias[1], kTanhBias[1]);
+        s1 += 2.0f * v1;
+
+        const float v2 = (y1 - s2) * G;
+        const float y2 = asymTanhEval(v2 + s2, kBias[2], kTanhBias[2]);
+        s2 += 2.0f * v2;
+
+        const float v3 = (y2 - s3) * G;
+        const float y3 = asymTanhEval(v3 + s3, kBias[3], kTanhBias[3]);
+        s3 += 2.0f * v3;
+
+        const float v4 = (y3 - s4) * G;
+        const float y4 = std::tanh(v4 + s4);
+        s4 += 2.0f * v4;
+
+        if (twoPole)
+        {
+            if (st.filterType == 0)      return y2;
+            else if (st.filterType == 1) return 2.0f * (y1 - y2);
+            else if (st.filterType == 2) return uSat - 2.0f * y1 + y2;
+            else                         return y2 + (uSat - 2.0f * y1 + y2);
+        }
+        else
+        {
+            if (st.filterType == 0)      return y4;
+            else if (st.filterType == 1) return 4.0f * (y2 - y4);
+            else if (st.filterType == 2) return uSat - 4.0f * y1 + 6.0f * y2 - 4.0f * y3 + y4;
+            else                         return y4 + (uSat - 4.0f * y1 + 6.0f * y2 - 4.0f * y3 + y4);
+        }
+    }
+
     float processSample(int channel, float x, TptFilterState& st)
     {
         float out = x;
@@ -301,7 +388,26 @@ namespace TptFilter_Ladder
             return out;
         }
 
-        if (m == 12 || m == 13 || m == 15)
+        if (m == 12)
+        {
+            static constexpr float kZeroBias[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+            for (int stage = 0; stage < st.currentStages; ++stage)
+                out = processOtaLadderStage(stage, ch, out, st, kZeroBias, kZeroBias, 0.20f);
+            return out;
+        }
+
+        if (m == 13)
+        {
+            static constexpr float kSsmBias[4] = { 0.055f, -0.055f, 0.055f, -0.055f };
+            static const float kSsmTanhBias[4] = {
+                std::tanh(0.055f), std::tanh(-0.055f), std::tanh(0.055f), std::tanh(-0.055f)
+            };
+            for (int stage = 0; stage < st.currentStages; ++stage)
+                out = processOtaLadderStage(stage, ch, out, st, kSsmBias, kSsmTanhBias, 0.30f);
+            return out;
+        }
+
+        if (m == 15)
         {
             for (int stage = 0; stage < st.currentStages; ++stage)
             {
@@ -322,36 +428,22 @@ namespace TptFilter_Ladder
 
                 float u_pre = c;
                 if (st.ladderRes > 3.5f) u_pre += 1e-6f;
-                float u;
-                if (m == 12)
-                    u = std::tanh(u_pre * 1.4f) / 1.4f;
-                else if (m == 13)
-                    u = u_pre;
-                else
-                    u = u_pre / (1.0f + std::abs(u_pre * 0.5f));
+                float u = u_pre / (1.0f + std::abs(u_pre * 0.5f));
 
                 float v1 = (u - s1_) * st.ladderG;
-                float y1 = v1 + s1_;
-                if      (m == 13) y1 = ssm2040Sat(y1, 0);
-                else if (m == 15) y1 = std::tanh(y1);
+                float y1 = std::tanh(v1 + s1_);
                 st.zdfState[stage][ch][0] = s1_ + 2.0f * v1;
 
                 float v2 = (y1 - s2_) * st.ladderG;
-                float y2 = v2 + s2_;
-                if      (m == 13) y2 = ssm2040Sat(y2, 1);
-                else if (m == 15) y2 = std::tanh(y2);
+                float y2 = std::tanh(v2 + s2_);
                 st.zdfState[stage][ch][1] = s2_ + 2.0f * v2;
 
                 float v3 = (y2 - s3_) * st.ladderG;
-                float y3 = v3 + s3_;
-                if      (m == 13) y3 = ssm2040Sat(y3, 2);
-                else if (m == 15) y3 = std::tanh(y3);
+                float y3 = std::tanh(v3 + s3_);
                 st.zdfState[stage][ch][2] = s3_ + 2.0f * v3;
 
                 float v4 = (y3 - s4_) * st.ladderG;
-                float y4 = v4 + s4_;
-                if      (m == 13) y4 = ssm2040Sat(y4, 3);
-                else if (m == 15) y4 = std::tanh(y4);
+                float y4 = std::tanh(v4 + s4_);
                 st.zdfState[stage][ch][3] = s4_ + 2.0f * v4;
 
                 if (st.slopeIdx == 0) {

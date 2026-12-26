@@ -222,12 +222,11 @@ float FilterVisualizer::magnitudeFor(float freq, const Snapshot& sn)
 
     float mag = 1.0f;
 
-    if (modelIdx == 0 || modelIdx == 3 || modelIdx == 4 || modelIdx == 9
-        || modelIdx == 14 || modelIdx == 16)
+    if (modelIdx == 0 || modelIdx == 3 || modelIdx == 4 || modelIdx == 9 || modelIdx == 16)
     {
         const int stages = (slopeIdx == 0) ? 1 : (slopeIdx == 1) ? 2 : (slopeIdx == 2) ? 4 : 8;
         float adjustedRes = res;
-        if (modelIdx != 14 && stages > 1)
+        if (stages > 1)
             adjustedRes = res * std::pow(0.6f, std::log2((float)stages));
         if (modelIdx == 0 || modelIdx == 3)
             adjustedRes = std::max((stages > 1) ? 0.5f : 0.35f, adjustedRes);
@@ -245,6 +244,16 @@ float FilterVisualizer::magnitudeFor(float freq, const Snapshot& sn)
         if (modelIdx == 4 || modelIdx == 16)
             mag *= (1.0f + res * 0.1f);
     }
+    else if (modelIdx == 14)
+    {
+        // CS-80 IG00156 V1.5.6: damping-controlled SVF, Q capped at 8.5
+        const float qEff = juce::jmap(juce::jlimit(0.1f, 10.0f, res), 0.1f, 10.0f, 0.5f, 8.5f);
+        const float d = 1.0f / qEff;
+        const float den = std::sqrt(std::pow(1.0f - w2, 2.0f) + std::pow(w_norm * d, 2.0f));
+        mag = 1.0f / den;
+        if (t == 2)      mag *= w2;
+        else if (t != 0) mag *= std::abs(1.0f - w2);
+    }
     else if (modelIdx == 23)
     {
         // Waveguide: コム状共鳴スペクトル
@@ -257,10 +266,12 @@ float FilterVisualizer::magnitudeFor(float freq, const Snapshot& sn)
         const float mm = (t == 0) ? comb_mag : (0.5f + 0.5f * comb_mag);
         mag = std::pow(mm, (float)stages);
     }
-    else if (modelIdx == 1)
+    else if (modelIdx == 1 || modelIdx == 12 || modelIdx == 13)
     {
-        // Moog Ladder V2: continuous bassComp=0.45, dedicated 2-pole (0.45*k) & 4-pole
-        const float r_moog = juce::jmap(juce::jlimit(0.1f, 10.0f, res), 0.1f, 10.0f, 0.0f, 4.5f);
+        // Moog (1) / CEM3320 (12) / SSM2040 (13): ZDF-NR 4-stage ladder + dedicated 2-pole
+        const float r_scale  = (modelIdx == 13) ? 4.8f : 4.5f;
+        const float bassComp = (modelIdx == 1) ? 0.45f : (modelIdx == 12) ? 0.20f : 0.30f;
+        const float r_moog   = juce::jmap(juce::jlimit(0.1f, 10.0f, res), 0.1f, 10.0f, 0.0f, r_scale);
         if (slopeIdx == 0)
         {
             const float k = r_moog * 0.45f;
@@ -271,7 +282,7 @@ float FilterVisualizer::magnitudeFor(float freq, const Snapshot& sn)
             if (t == 1)      mag *= 2.0f * w_norm;
             else if (t == 2) mag *= w2;
             else if (t == 3) mag *= std::abs(1.0f - w2);
-            mag *= (1.0f + 0.45f * k);
+            mag *= (1.0f + bassComp * k);
         }
         else
         {
@@ -285,11 +296,11 @@ float FilterVisualizer::magnitudeFor(float freq, const Snapshot& sn)
             else if (t == 2) mag *= w2 * w2;
             else if (t == 3) mag *= (1.0f + w2 * w2);
             mag = std::pow(mag, (float)cascade);
-            mag *= (1.0f + 0.45f * r_sc);
+            mag *= (1.0f + bassComp * r_sc);
         }
         mag = std::min(mag, 1000.0f);
     }
-    else if (modelIdx == 12 || modelIdx == 13 || modelIdx == 15)
+    else if (modelIdx == 15)
     {
         const float r_scale = (modelIdx == 13) ? 5.0f : 4.5f;
         const float r_moog = juce::jmap(juce::jlimit(0.1f, 10.0f, res), 0.1f, 10.0f, 0.0f, r_scale);
